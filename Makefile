@@ -400,6 +400,22 @@ ifeq ($(opt_trace),yes)
 	xroar_LDFLAGS += $(opt_trace_LDFLAGS)
 endif
 
+opt_rasppi_OBJS = \
+	rasppi/ao_rasppi.o \
+	rasppi/keyboard_rasppi.o \
+	rasppi/rasppi_audio.o \
+	rasppi/ui_rasppi.o \
+	rasppi/vo_rasppi.o
+CLEAN += $(opt_rasppi_OBJS)
+ifeq ($(opt_rasppi),yes)
+	xroar_opt_OBJS += $(opt_rasppi_OBJS)
+	xroar_opt_CFLAGS += $(opt_rasppi_CFLAGS)
+	xroar_opt_LDFLAGS += $(opt_rasppi_LDFLAGS)
+$(opt_rasppi_OBJS): | rasppi
+rasppi:
+	mkdir -p rasppi
+endif
+
 ############################################################################
 # Build rules
 
