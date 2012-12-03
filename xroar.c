@@ -114,6 +114,7 @@ static int xroar_opt_volume = 100;
 _Bool xroar_fast_sound = 0;
 #endif
 _Bool xroar_opt_fullscreen = 0;
+_Bool xroar_opt_opengl_shader = 1;
 int xroar_opt_ccr = CROSS_COLOUR_5BIT;
 int xroar_opt_frameskip = 0;
 char *xroar_opt_keymap = NULL;
@@ -269,6 +270,7 @@ static struct xconfig_option xroar_options[] = {
 	XC_SET_BOOL("fast-sound", &xroar_fast_sound),
 #endif
 	XC_SET_BOOL("fs", &xroar_opt_fullscreen),
+	XC_SET_BOOL("opengl-shader", &xroar_opt_opengl_shader),
 	XC_SET_ENUM("ccr", &xroar_opt_ccr, ccr_list),
 	XC_SET_INT("fskip", &xroar_opt_frameskip),
 	XC_SET_STRING("keymap", &xroar_opt_keymap),
@@ -734,6 +736,7 @@ static void helptext(void) {
 "  -fast-sound           faster but less accurate sound\n"
 #endif
 "  -fs                   start emulator full-screen if possible\n"
+"  -opengl-shader        enable OpenGL shader (default, if possible)\n"
 "  -ccr RENDERER         cross-colour renderer (-ccr help for list)\n"
 "  -fskip FRAMES         frameskip (default: 0)\n"
 "  -keymap CODE          host keyboard type (uk, us, fr, fr_CA, de)\n"

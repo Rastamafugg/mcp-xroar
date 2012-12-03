@@ -19,11 +19,14 @@
 /* OpenGL code is common to several video modules.  All the stuff that's not
  * toolkit-specific goes in here. */
 
+#define GL_GLEXT_PROTOTYPES
+
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
+#include "portalib/glib.h"
 
 #include "config.h"
 
@@ -33,16 +36,18 @@
 # include <GL/gl.h>
 #endif
 
-#include "portalib/glib.h"
-
 #ifdef WINDOWS32
 #include "windows32/common_windows32.h"
 #include <GL/glext.h>
 #endif
 
 #include "vdg.h"
-#include "vo_opengl.h"
 #include "xroar.h"
+#include "opengl/vo_opengl.h"
+
+#ifdef HAVE_OPENGL_GLSL
+#include "opengl/ntsc_glsl.h"
+#endif
 
 /*** ***/
 
@@ -88,10 +93,17 @@ static GLfloat vertices[][2] = {
 	{ 0., 0. }
 };
 
+#ifdef HAVE_OPENGL_GLSL
+static _Bool have_shader = 0;
+static unsigned int shader_fp, shader_id;
+static GLuint palette_texnum = 1;
+static void compile_shaders(void);
+#endif
+
 _Bool vo_opengl_init(void) {
 	screen_tex = g_malloc(320 * 240 * sizeof(Pixel));
-	window_width = 640;
-	window_height = 480;
+	window_width = 0;
+	window_height = 0;
 	xoffset = yoffset = 0;
 
 	switch (xroar_opt_gl_filter) {
@@ -125,6 +137,10 @@ void vo_opengl_alloc_colours(void) {
 }
 
 void vo_opengl_set_window_size(unsigned w, unsigned h) {
+
+	if (window_width == w && window_height == h)
+		return;
+
 	window_width = w;
 	window_height = h;
 
@@ -159,10 +175,24 @@ void vo_opengl_set_window_size(unsigned w, unsigned h) {
 	glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
 	glClearDepth(1.0f);
 
+#ifdef HAVE_OPENGL_GLSL
+	compile_shaders();
+	glDeleteTextures(1, &palette_texnum);
+	glActiveTexture(GL_TEXTURE1);
+	glGenTextures(1, &palette_texnum);
+	glBindTexture(GL_TEXTURE_2D, palette_texnum);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB5, 32, 2, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, artifact_5bit);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+	glActiveTexture(GL_TEXTURE0);
+#endif
+
 	glDeleteTextures(1, &texnum);
 	glGenTextures(1, &texnum);
 	glBindTexture(GL_TEXTURE_2D, texnum);
-	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB5, 512, 256, 0, GL_RGB, GL_UNSIGNED_BYTE, NULL);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB5, 512, 256, 0, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, NULL);
 	if (filter == FILTER_NEAREST
 	    || (filter == FILTER_AUTO && (width % 320) == 0 && (height % 240) == 0)) {
 		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
@@ -182,6 +212,16 @@ void vo_opengl_set_window_size(unsigned w, unsigned h) {
 
 	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 	glColor4f(1.0, 1.0, 1.0, 1.0);
+
+#ifdef HAVE_OPENGL_GLSL
+	glUseProgram(shader_id);
+	GLint uloc = glGetUniformLocation(shader_id, "input_texture");
+	glUniform1i(uloc, 0);
+	uloc = glGetUniformLocation(shader_id, "palette_texture");
+	glUniform1i(uloc, 1);
+	uloc = glGetUniformLocation(shader_id, "phase");
+	glUniform1f(uloc, 0.0);
+#endif
 
 	vertices[0][0] = xoffset;
 	vertices[0][1] = yoffset;
@@ -213,5 +253,49 @@ void vo_opengl_render_scanline(uint8_t *scanline_data) {
 }
 
 void vo_opengl_update_cross_colour_phase(void) {
+#ifdef HAVE_OPENGL_GLSL
+	if (!have_shader) {
+		update_cross_colour_phase();
+		return;
+	}
+	video_module->render_scanline = render_scanline;
+	if (xroar_machine_config->cross_colour_phase == CROSS_COLOUR_OFF) {
+		glUseProgram(0);
+	} else {
+		int phase = xroar_machine_config->cross_colour_phase - 1;
+		glUseProgram(shader_id);
+		GLint uloc = glGetUniformLocation(shader_id, "phase");
+		glUniform1f(uloc, (float)phase);
+	}
+#else
 	update_cross_colour_phase();
+#endif
 }
+
+#ifdef HAVE_OPENGL_GLSL
+static char logbuf[1024];
+
+static void compile_shaders(void) {
+	if (!xroar_opt_opengl_shader) {
+		have_shader = 0;
+		return;
+	}
+	shader_fp = glCreateShader(GL_FRAGMENT_SHADER);
+	glShaderSource(shader_fp, 1, &ntsc_glsl, NULL);
+	glCompileShader(shader_fp);
+	glGetShaderInfoLog(shader_fp, sizeof(logbuf), NULL, logbuf);
+	if (logbuf[0]) {
+		printf("fragment: ");
+		puts(logbuf);
+	}
+	shader_id = glCreateProgram();
+	glAttachShader(shader_id, shader_fp);
+	glLinkProgram(shader_id);
+	glGetShaderInfoLog(shader_id, sizeof(logbuf), NULL, logbuf);
+	if (logbuf[0]) {
+		printf("link: ");
+		puts(logbuf);
+	}
+	have_shader = 1;
+}
+#endif

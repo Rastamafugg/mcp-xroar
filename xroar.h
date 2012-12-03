@@ -70,6 +70,7 @@ extern int xroar_opt_ao_buffer_samples;
 extern _Bool xroar_fast_sound;
 #endif
 extern _Bool xroar_opt_fullscreen;
+extern _Bool xroar_opt_opengl_shader;
 extern int xroar_opt_frameskip;
 extern char *xroar_opt_keymap;
 extern _Bool xroar_kbd_translate;

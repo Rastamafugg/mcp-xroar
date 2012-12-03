@@ -24,7 +24,7 @@
 #include "logging.h"
 #include "module.h"
 #include "vdg.h"
-#include "vo_opengl.h"
+#include "opengl/vo_opengl.h"
 #include "xroar.h"
 
 static _Bool init(void);

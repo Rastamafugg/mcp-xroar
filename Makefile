@@ -225,12 +225,16 @@ ifeq ($(opt_gtkgl),yes)
 $(xroar_gtkgl_OBJS_C): | gtk2
 endif
 
-xroar_opengl_OBJS_C = vo_opengl.o
+xroar_opengl_OBJS_C = opengl/vo_opengl.o
 CLEAN += $(xroar_opengl_OBJS_C)
 ifeq ($(opt_opengl),yes)
 	xroar_OBJS_C += $(xroar_opengl_OBJS_C)
 	xroar_CFLAGS += $(opt_opengl_CFLAGS)
 	xroar_LDFLAGS += $(opt_opengl_LDFLAGS)
+opengl/vo_opengl.o: opengl/ntsc_glsl.h
+$(opt_opengl_OBJS) opengl/ntsc_glsl.h: | opengl
+opengl:
+	mkdir -p opengl
 endif
 
 xroar_sdl_OBJS_C = \
@@ -556,6 +560,13 @@ vdg_bitmaps.c: tools/font2c | $(SRCROOT)/font-6847.png
 gtk2/%_glade.h: $(SRCROOT)/gtk2/%.glade | gtk2
 	echo "static const gchar *$(@:%.h=%) =" | sed 's/\*.*\//\*/'> $@
 	sed 's/"/'\''/g;s/^\( *\)/\1"/;s/$$/"/;' $< >> $@
+	echo ";" >> $@
+
+#
+
+opengl/%_glsl.h: $(SRCROOT)/opengl/%.glsl
+	echo "static const char *$(@:%.h=%) =" | sed 's/\*.*\//\*/'> $@
+	sed 's/"/'\''/g;s/^\( *\)/\1"/;s/$$/\\n"/;' $< >> $@
 	echo ";" >> $@
 
 ############################################################################
