@@ -25,6 +25,7 @@ zlib
 glib2
 gtk2
 opengl
+opengl_glsl
 gtkgl
 sdl
 sdlgl
@@ -781,6 +782,61 @@ fi
 
 ########
 
+if test "$_opengl" \!= "no"; then
+	echocheck OpenGL
+	cat > $TMPC <<EOF
+#if defined(__APPLE_CC__)
+# include <OpenGL/gl.h>
+#else
+# include <GL/gl.h>
+#endif
+int main(int argc, char **argv) { GLuint t; glGenTextures(1, &t); return 0; }
+EOF
+	_opengl=no
+	opengl_ldflags="-lGL"
+	target_cc_check "" "$opengl_ldflags" && _opengl=yes
+	if test "$_opengl" = "no"; then
+		opengl_ldflags="-framework OpenGL"
+		target_cc_check "" "$opengl_ldflags" && _opengl=yes
+	fi
+	if test "$_opengl" = "no"; then
+		opengl_ldflags="-lopengl32"
+		target_cc_check "" "$opengl_ldflags" && _opengl=yes
+	fi
+	echo "$_opengl"
+fi
+if test "$_opengl" = "yes"; then
+	_opengl_def="#define HAVE_OPENGL"
+else
+	_opengl_def="#undef HAVE_OPENGL"
+fi
+
+########
+
+test "$_opengl" = "no" && _opengl_glsl=no
+if test "$_opengl_glsl" \!= "no"; then
+	echocheck OpenGL Shading Language
+	cat > $TMPC <<EOF
+#define GL_GLEXT_PROTOTYPES
+#if defined(__APPLE_CC__)
+# include <OpenGL/gl.h>
+#else
+# include <GL/gl.h>
+#endif
+int main(int argc, char **argv) { (void)glCreateShader(0); glShaderSource(0, 0, "", 0); return 0; }
+EOF
+	_opengl_glsl=no
+	target_cc_check "" "$opengl_ldflags" && _opengl_glsl=yes
+	echo "$_opengl_glsl"
+fi
+if test "$_opengl_glsl" = "yes"; then
+	_opengl_glsl_def="#define HAVE_OPENGL_GLSL"
+else
+	_opengl_glsl_def="#undef HAVE_OPENGL_GLSL"
+fi
+
+########
+
 if test "$_gtk2" \!= "no"; then
 	echocheck GTK+-2
 	test -z "$gtk2_cflags" && gtk2_cflags=`$target_pkg_config --cflags gtk+-2.0 2> /dev/null`
@@ -803,6 +859,7 @@ fi
 
 ########
 
+test "$_opengl" = "no" && _gtkgl=no
 if test "$_gtkgl" \!= "no"; then
 	echocheck GtkGLExt
 	test -z "$gtkgl_cflags" && gtkgl_cflags=`$target_pkg_config --cflags gtkglext-1.0 2> /dev/null`
@@ -819,7 +876,6 @@ fi
 if test "$_gtkgl" = "yes"; then
 	_gtkgl_def="#define HAVE_GTKGL"
 	_have_video_driver=yes
-	_opengl=yes
 else
 	_gtkgl_def="#undef HAVE_GTKGL"
 fi
@@ -1094,34 +1150,27 @@ if test "$_sdl" = "yes"; then
 	sdl_objcflags="$sdl_cflags"
 else
 	_sdl_def="#undef HAVE_SDL"
-	_sdlgl=no
 fi
 
 ########
 
+test "$_opengl" = "no" && _sdlgl=no
+test "$_sdl" = "no" && _sdlgl=no
 if test "$_sdlgl" \!= "no"; then
 	echocheck SDL OpenGL support
 	cat > $TMPC <<EOF
 #include <SDL.h>
 #include <SDL_opengl.h>
-int main(int argc, char **argv) { GLuint t; SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 5); glGenTextures(1, &t); return 0; }
+int main(int argc, char **argv) { GLuint t; SDL_GL_SetAttribute(SDL_GL_RED_SIZE, 5); return 0; }
 EOF
 	_sdlgl=no
-	sdlgl_ldflags="-lGL"
+	sdlgl_ldflags="$opengl_ldflags"
 	target_cc_check "$sdl_cflags" "$sdl_ldflags $sdlgl_ldflags" && _sdlgl=yes
-	if test "$_sdlgl" = "no"; then
-		sdlgl_ldflags="-framework OpenGL"
-		target_cc_check "$sdl_cflags" "$sdl_ldflags $sdlgl_ldflags" && _sdlgl=yes
-	fi
-	if test "$_sdlgl" = "no"; then
-		sdlgl_ldflags="-lopengl32"
-		target_cc_check "$sdl_cflags" "$sdl_ldflags $sdlgl_ldflags" && _sdlgl=yes
-	fi
 	echo "$_sdlgl"
 fi
 if test "$_sdlgl" = "yes"; then
 	_sdlgl_def="#define HAVE_SDLGL"
-	_opengl=yes
+	_have_video_driver=yes
 else
 	_sdlgl_def="#undef HAVE_SDLGL"
 fi
