@@ -128,6 +128,9 @@ static int set_fullscreen(_Bool fullscreen) {
 	if (want_width < 320) want_width = 320;
 	if (want_height < 240) want_height = 240;
 
+	// Clean up old OpenGL context
+	vo_opengl_cleanup();
+
 	screen = SDL_SetVideoMode(want_width, want_height, 0, SDL_OPENGL|(fullscreen?SDL_FULLSCREEN:SDL_RESIZABLE));
 	if (screen == NULL) {
 		LOG_ERROR("Failed to initialise display\n");
@@ -140,6 +143,7 @@ static int set_fullscreen(_Bool fullscreen) {
 		SDL_ShowCursor(SDL_ENABLE);
 	video_sdlgl_module.is_fullscreen = fullscreen;
 
+	// Finish initialising new OpenGL context
 	vo_opengl_set_window_size(want_width, want_height);
 
 	return 0;

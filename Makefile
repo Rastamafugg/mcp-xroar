@@ -231,8 +231,8 @@ ifeq ($(opt_opengl),yes)
 	xroar_OBJS_C += $(xroar_opengl_OBJS_C)
 	xroar_CFLAGS += $(opt_opengl_CFLAGS)
 	xroar_LDFLAGS += $(opt_opengl_LDFLAGS)
-opengl/vo_opengl.o: opengl/ntsc_glsl.h
-$(opt_opengl_OBJS) opengl/ntsc_glsl.h: | opengl
+opengl/vo_opengl.o: opengl/ntsc_glsl.h opengl/vertex_glsl.h
+$(xroar_opengl_OBJS_C) opengl/ntsc_glsl.h opengl/vertex_glsl.h: | opengl
 opengl:
 	mkdir -p opengl
 endif

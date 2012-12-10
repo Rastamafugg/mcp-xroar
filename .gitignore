@@ -39,6 +39,7 @@ gtk2/top_window_glade.h
 gtk2/tapecontrol_glade.h
 gtk2/drivecontrol_glade.h
 opengl/ntsc_glsl.h
+opengl/vertex_glsl.h
 windows32/xroar.res
 ## software images that might be left around
 *.cas
