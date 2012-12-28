@@ -93,7 +93,7 @@
 #define SHORT_RELATIVE(r)       { BYTE_IMMEDIATE(0,r); r = sex(r); }
 #define LONG_RELATIVE(r)        WORD_IMMEDIATE(0,r)
 
-#define TAKEN_CYCLES(c) do { m6809_nvma_cycles(c); cycle += c; } while (0)
+#define TAKEN_CYCLES(c) do { for (int i = (c); i; i--) peek_byte(0xffff); } while (0)
 
 #define PUSHWORD(s,r)   { s -= 2; store_byte(s+1, r); store_byte(s, r >> 8); }
 #define PUSHBYTE(s,r)   { s--; store_byte(s, r); }
@@ -204,12 +204,10 @@ static enum m6809_cpu_state cpu_state;
 /* Dummy handlers */
 static uint8_t dummy_read_cycle(uint16_t a) { (void)a; return 0; }
 static void dummy_write_cycle(uint16_t a, uint8_t v) { (void)a; (void)v; }
-static void dummy_nvma_cycles(int c) { (void)c; }
 
 /* External handlers */
 uint8_t (*m6809_read_cycle)(uint16_t addr) = dummy_read_cycle;
 void (*m6809_write_cycle)(uint16_t addr, uint8_t value) = dummy_write_cycle;
-void (*m6809_nvma_cycles)(int cycles) = dummy_nvma_cycles;
 void (*m6809_instruction_hook)(M6809State *state) = NULL;
 void (*m6809_instruction_posthook)(M6809State *state) = NULL;
 void (*m6809_interrupt_hook)(uint16_t vector) = NULL;
