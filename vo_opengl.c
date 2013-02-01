@@ -49,6 +49,7 @@
 /* Define stuff required for vo_generic_ops and include it */
 
 typedef uint16_t Pixel;
+#define RENDERER uint16
 #define MAPCOLOUR(r,g,b) ( (((r) & 0xf8) << 8) | (((g) & 0xfc) << 3) | (((b) & 0xf8) >> 3) )
 #define VIDEO_SCREENBASE (screen_tex)
 #define XSTEP 1
@@ -107,7 +108,12 @@ _Bool vo_opengl_init(void) {
 	}
 
 	alloc_colours();
-	pixel = VIDEO_TOPLEFT + VIDEO_VIEWPORT_YOFFSET;
+	vdg_output = VIDEO_TOPLEFT + VIDEO_VIEWPORT_YOFFSET;
+	vdg_window_x1 = ((VDG_tLB / 2) - 32);
+	vdg_window_y1 = VDG_TOP_BORDER_START + 1;
+	vdg_window_x2 = vdg_window_x1 + 320;
+	vdg_window_y2 = vdg_window_y1 + 240;
+	vdg_set_output_uint16(vdg_colour);
 	return 1;
 }
 
@@ -201,11 +207,13 @@ void vo_opengl_vsync(void) {
 			GL_UNSIGNED_SHORT_5_6_5, screen_tex);
 	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 	pixel = VIDEO_TOPLEFT + VIDEO_VIEWPORT_YOFFSET;
+	if (xroar_machine_config->cross_colour_phase == CROSS_COLOUR_OFF)
+		vdg_output = pixel;
 	/* Video module should now do whatever's required to swap buffers */
 }
 
-void vo_opengl_render_scanline(uint8_t *scanline_data) {
-	render_scanline(scanline_data);
+void vo_opengl_render_scanline(void) {
+	render_scanline();
 }
 
 void vo_opengl_update_cross_colour_phase(void) {

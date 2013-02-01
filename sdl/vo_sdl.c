@@ -37,7 +37,7 @@ static _Bool init(void);
 static void shutdown(void);
 static void alloc_colours(void);
 static void vsync(void);
-static void render_scanline(uint8_t *scanline_data);
+static void render_scanline(void);
 static int set_fullscreen(_Bool fullscreen);
 static void update_cross_colour_phase(void);
 
@@ -52,6 +52,7 @@ VideoModule video_sdl_module = {
 };
 
 typedef Uint8 Pixel;
+#define RENDERER uint8
 #define RESET_PALETTE() reset_palette()
 #define MAPCOLOUR(r,g,b) alloc_and_map(r, g, b)
 #define VIDEO_SCREENBASE ((Pixel *)screen->pixels)
@@ -111,11 +112,13 @@ static _Bool init(void) {
 		windows32_main_hwnd = sdlinfo.window;
 	}
 #endif
+	LOCK_SURFACE;
 	vsync();
 	return 1;
 }
 
 static void shutdown(void) {
+	UNLOCK_SURFACE;
 	set_fullscreen(0);
 	/* Should not be freed by caller: SDL_FreeSurface(screen); */
 	SDL_QuitSubSystem(SDL_INIT_VIDEO);
@@ -128,8 +131,13 @@ static int set_fullscreen(_Bool fullscreen) {
 		return 1;
 	}
 	SDL_WM_SetCaption("XRoar", "XRoar");
-	pixel = VIDEO_TOPLEFT + VIDEO_VIEWPORT_YOFFSET;
 	alloc_colours();
+	vdg_set_output_uint8(vdg_colour);
+	vdg_output = VIDEO_TOPLEFT + VIDEO_VIEWPORT_YOFFSET;
+	vdg_window_x1 = ((VDG_tLB / 2) - 32);
+	vdg_window_y1 = VDG_TOP_BORDER_START + 1;
+	vdg_window_x2 = vdg_window_x1 + 320;
+	vdg_window_y2 = vdg_window_y1 + 240;
 	if (fullscreen)
 		SDL_ShowCursor(SDL_DISABLE);
 	else
@@ -139,6 +147,10 @@ static int set_fullscreen(_Bool fullscreen) {
 }
 
 static void vsync(void) {
+	UNLOCK_SURFACE;
 	SDL_UpdateRect(screen, 0, 0, 320, 240);
 	pixel = VIDEO_TOPLEFT + VIDEO_VIEWPORT_YOFFSET;
+	if (xroar_machine_config->cross_colour_phase == CROSS_COLOUR_OFF)
+		vdg_output = pixel;
+	LOCK_SURFACE;
 }

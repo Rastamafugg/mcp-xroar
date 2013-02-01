@@ -37,7 +37,7 @@ static _Bool init(void);
 static void shutdown(void);
 static void alloc_colours(void);
 static void vsync(void);
-static void render_scanline(uint8_t *scanline_data);
+static void render_scanline(void);
 static void resize(unsigned int w, unsigned int h);
 static int set_fullscreen(_Bool fullscreen);
 static void update_cross_colour_phase(void);
@@ -53,6 +53,7 @@ VideoModule video_sdlyuv_module = {
 };
 
 typedef Uint32 Pixel;
+#define RENDERER uint32
 #define MAPCOLOUR(r,g,b) map_colour((r), (g), (b))
 #define VIDEO_SCREENBASE ((Pixel *)overlay->pixels[0])
 #define XSTEP 1
@@ -138,6 +139,11 @@ static _Bool init(void) {
 		LOG_WARN("Warning: SDL overlay is not hardware accelerated\n");
 	}
 	alloc_colours();
+	vdg_set_output_uint32(vdg_colour);
+	vdg_window_x1 = ((VDG_tLB / 2) - 32);
+	vdg_window_y1 = VDG_TOP_BORDER_START + 1;
+	vdg_window_x2 = vdg_window_x1 + 320;
+	vdg_window_y2 = vdg_window_y1 + 240;
 #ifdef WINDOWS32
 	{
 		SDL_version sdlver;
@@ -148,11 +154,13 @@ static _Bool init(void) {
 		windows32_main_hwnd = sdlinfo.window;
 	}
 #endif
+	LOCK_SURFACE;
 	vsync();
 	return 1;
 }
 
 static void shutdown(void) {
+	UNLOCK_SURFACE;
 	set_fullscreen(0);
 	SDL_FreeYUVOverlay(overlay);
 	/* Should not be freed by caller: SDL_FreeSurface(screen); */
@@ -233,6 +241,10 @@ static int set_fullscreen(_Bool fullscreen) {
 }
 
 static void vsync(void) {
+	UNLOCK_SURFACE;
 	SDL_DisplayYUVOverlay(overlay, &dstrect);
 	pixel = VIDEO_TOPLEFT + VIDEO_VIEWPORT_YOFFSET;
+	if (xroar_machine_config->cross_colour_phase == CROSS_COLOUR_OFF)
+		vdg_output = pixel;
+	LOCK_SURFACE;
 }

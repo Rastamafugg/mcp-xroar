@@ -21,17 +21,12 @@
 #include "module.h"
 
 static void no_op(void);
-static void no_op_render(uint8_t *);
 
 VideoModule video_null_module = {
 	.common = { .name = "null", .description = "No video" },
 	.vsync = no_op,
-	.render_scanline = no_op_render,
+	.render_scanline = no_op,
 };
 
 static void no_op(void) {
-}
-
-static void no_op_render(uint8_t *scanline_data) {
-	(void)scanline_data;
 }

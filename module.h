@@ -31,7 +31,7 @@ typedef struct {
 	int (*set_fullscreen)(_Bool fullscreen);
 	_Bool is_fullscreen;
 	float scale;
-	void (*render_scanline)(uint8_t *scanline_data);
+	void (*render_scanline)(void);
 	void (*vsync)(void);
 	void (*update_cross_colour_phase)(void);
 } VideoModule;

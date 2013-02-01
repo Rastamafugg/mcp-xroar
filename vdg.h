@@ -56,8 +56,32 @@ enum vdg_colour {
  * second a pointer to a buffer to receive them. */
 extern void (*vdg_fetch_bytes)(int, uint8_t *);
 
+// Video module configures these window coordinates.  x1 = pixels from left
+// border, y1 = scanlines from top border.  x2 must be within the right border,
+// y2 within the bottom border.
+
+extern unsigned vdg_window_x1, vdg_window_y1;
+extern unsigned vdg_window_x2, vdg_window_y2;
+
+// Video module updates vdg_output to point to the base of the next scanline to
+// be rendered to by the VDG code.  vsync() and hsync() should probably update
+// this.
+
+extern void *vdg_output;
+
+// A buffer large enough to store the largest 8-bit output.
+
+extern uint8_t vdg_pixel_buffer[];
+
+// A dummy palette mapping VDG colours to themselves.
+
+extern const uint8_t vdg_dummy_palette[];
+
 void vdg_init(void);
 void vdg_reset(void);
+void vdg_set_output_uint8(const uint8_t *palette);
+void vdg_set_output_uint16(const uint16_t *palette);
+void vdg_set_output_uint32(const uint32_t *palette);
 /* Mode bits:
  * 7..5  GM2..GM0
  * 4    ¬INT/EXT

@@ -40,7 +40,6 @@ void (*vdg_fetch_bytes)(int, uint8_t *);
 
 static event_ticks scanline_start;
 static _Bool is_32byte;
-static void render_scanline(void);
 
 static int beam_pos;
 
@@ -49,9 +48,7 @@ static _Bool nA_G;
 static _Bool nINT_EXT, nINT_EXT_, nINT_EXT__;
 static _Bool GM0;
 static _Bool CSS, CSS_, CSS__;
-static uint8_t pixel_data[456];
 
-static uint8_t *pixel;
 static uint8_t s_fg_colour;
 static uint8_t s_bg_colour;
 static uint8_t fg_colour;
@@ -86,14 +83,80 @@ static void do_hs_rise(void *);
 
 #define SCANLINE(s) ((s) % VDG_FRAME_DURATION)
 
+// - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+
+// The default values here define a centred 320x240 window
+#define DEFAULT_X1 ((VDG_tLB / 2) - 32)
+#define DEFAULT_Y1 (VDG_TOP_BORDER_START + 1)
+unsigned vdg_window_x1 = DEFAULT_X1;
+unsigned vdg_window_y1 = DEFAULT_Y1;
+unsigned vdg_window_x2 = DEFAULT_X1 + 320;
+unsigned vdg_window_y2 = DEFAULT_Y1 + 240;
+
+uint8_t vdg_pixel_buffer[VDG_tAVB/2];
+const uint8_t vdg_dummy_palette[12] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+
+static const void *vdg_palette = vdg_dummy_palette;
+void *vdg_output = vdg_pixel_buffer;
+static void *pixel = NULL;
+
+// Define 8-bit renderer:
+
+#define OUT_TYPE uint8_t
+#define OUT_PREFIX uint8_
+#include "vdg_generic.c"
+
+// Define 16-bit renderer:
+
+#undef OUT_TYPE
+#define OUT_TYPE uint16_t
+#undef OUT_PREFIX
+#define OUT_PREFIX uint16_
+#include "vdg_generic.c"
+
+// Define 32-bit renderer:
+
+#undef OUT_TYPE
+#define OUT_TYPE uint32_t
+#undef OUT_PREFIX
+#define OUT_PREFIX uint32_
+#include "vdg_generic.c"
+
+static void (*render_border)(void) = uint8_render_border;
+static void (*render_scanline)(void) = uint8_render_scanline;
+
+// - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+
 void vdg_init(void) {
 	event_init(&hs_fall_event, do_hs_fall, NULL);
 	event_init(&hs_rise_event, do_hs_rise, NULL);
+	memset(vdg_pixel_buffer, 0, sizeof(vdg_pixel_buffer));
+}
+
+void vdg_set_output_uint8(const uint8_t *palette) {
+	render_border = uint8_render_border;
+	render_scanline = uint8_render_scanline;
+	vdg_palette = palette;
+	pixel = vdg_output;
+}
+
+void vdg_set_output_uint16(const uint16_t *palette) {
+	render_border = uint16_render_border;
+	render_scanline = uint16_render_scanline;
+	vdg_palette = palette;
+	pixel = vdg_output;
+}
+
+void vdg_set_output_uint32(const uint32_t *palette) {
+	render_border = uint32_render_border;
+	render_scanline = uint32_render_scanline;
+	vdg_palette = palette;
+	pixel = vdg_output;
 }
 
 void vdg_reset(void) {
 	video_module->vsync();
-	pixel = pixel_data;
+	pixel = vdg_output;
 	frame = 0;
 	scanline = 0;
 	subline = 0;
@@ -104,26 +167,33 @@ void vdg_reset(void) {
 	beam_pos = 0;
 	vram_idx = 0;
 	vram_bit = 0;
-	lborder_remaining = VDG_tLB / 2;
+	lborder_remaining = (VDG_tLB / 2) - vdg_window_x1;
 	vram_remaining = is_32byte ? 32 : 16;
-	rborder_remaining = VDG_tRB / 2;
+	//rborder_remaining = VDG_tRB / 2;
+	rborder_remaining = vdg_window_y2 - 256 - lborder_remaining - vdg_window_x1;
 }
 
 static void do_hs_fall(void *data) {
 	(void)data;
 	/* Finish rendering previous scanline */
-	if (frame == 0 && (scanline == VDG_TOP_BORDER_START || scanline == VDG_ACTIVE_AREA_END))
-		memset(pixel_data, border_colour, 372);
-	if (frame == 0 && scanline >= (VDG_TOP_BORDER_START + 1) && scanline < (VDG_BOTTOM_BORDER_END - 2)) {
-		if (scanline >= VDG_ACTIVE_AREA_START && scanline < VDG_ACTIVE_AREA_END) {
+	if (frame == 0) {
+		if (scanline >= vdg_window_y1 && scanline < VDG_ACTIVE_AREA_START) {
+			render_border();
+			video_module->render_scanline();
+			pixel = vdg_output;
+		} else if (scanline >= VDG_ACTIVE_AREA_START && scanline < VDG_ACTIVE_AREA_END) {
 			render_scanline();
 			sam_vdg_hsync();
-			pixel = pixel_data;
 			subline++;
 			if (subline > 11)
 				subline = 0;
+			video_module->render_scanline();
+			pixel = vdg_output;
+		} else if (scanline >= VDG_ACTIVE_AREA_END && scanline < vdg_window_y2) {
+			render_border();
+			video_module->render_scanline();
+			pixel = vdg_output;
 		}
-		video_module->render_scanline(pixel_data);
 	}
 
 	/* HS falling edge */
@@ -152,9 +222,9 @@ static void do_hs_fall(void *data) {
 	beam_pos = 0;
 	vram_idx = 0;
 	vram_bit = 0;
-	lborder_remaining = VDG_tLB / 2;
+	lborder_remaining = (VDG_tLB / 2) - vdg_window_x1;
 	vram_remaining = is_32byte ? 32 : 16;
-	rborder_remaining = VDG_tRB / 2;
+	rborder_remaining = vdg_window_x2 - 256 - lborder_remaining - vdg_window_x1;
 
 	if (scanline == VDG_ACTIVE_AREA_START) {
 		subline = 0;
@@ -172,8 +242,10 @@ static void do_hs_fall(void *data) {
 		frame--;
 		if (frame < 0)
 			frame = xroar_frameskip;
-		if (frame == 0)
+		if (frame == 0) {
 			video_module->vsync();
+			pixel = vdg_output;
+		}
 	}
 
 }
@@ -182,141 +254,6 @@ static void do_hs_rise(void *data) {
 	(void)data;
 	/* HS rising edge */
 	PIA_SET_Cx1(PIA0.a);
-}
-
-static void render_scanline(void) {
-	int beam_to = ((int)(event_current_tick - scanline_start) - SCAN_OFFSET) / 2;
-	if (beam_to > 372)
-		beam_to = 372;
-	if (beam_pos >= beam_to)
-		return;
-
-	while (lborder_remaining > 0) {
-		if ((beam_pos & 7) == 4) {
-			CSS_ = CSS__;
-			nINT_EXT_ = nINT_EXT__;
-		}
-		*(pixel++) = border_colour;
-		beam_pos++;
-		lborder_remaining--;
-		if (beam_pos >= beam_to)
-			return;
-	}
-
-	while (vram_remaining > 0) {
-		if (vram_bit == 0) {
-			if (vram_idx == 0)
-				vdg_fetch_bytes(16, vram);
-			vram_g_data = vram[vram_idx];
-			vram_idx = (vram_idx + 1) & 15;
-			vram_bit = 8;
-			nA_S = vram_g_data & 0x80;
-
-			CSS = CSS_;
-			CSS_ = CSS__;
-			nINT_EXT = nINT_EXT_;
-			nINT_EXT_ = nINT_EXT__;
-			cg_colours = !CSS ? VDG_GREEN : VDG_WHITE;
-
-			if (!nA_G && !nA_S) {
-				_Bool INV = vram_g_data & 0x40;
-				if (!nINT_EXT)
-					vram_g_data = vdg_alpha[(vram_g_data&0x3f)*12 + subline];
-				if (INV)
-					vram_g_data = ~vram_g_data;
-			}
-
-			if (!nA_G && nA_S) {
-				vram_sg_data = vram_g_data;
-				if (!nINT_EXT) {
-					if (subline < 6)
-						vram_sg_data >>= 2;
-					s_fg_colour = (vram_g_data >> 4) & 7;
-				} else {
-					if (subline < 4)
-						vram_sg_data >>= 4;
-					else if (subline < 8)
-						vram_sg_data >>= 2;
-					s_fg_colour = cg_colours + ((vram_g_data >> 6) & 3);
-				}
-				s_bg_colour = !nA_G ? VDG_BLACK : VDG_GREEN;
-				vram_sg_data = ((vram_sg_data & 2) ? 0xf0 : 0) | ((vram_sg_data & 1) ? 0x0f : 0);
-			}
-
-			if (!nA_G) {
-				render_mode = !nA_S ? VDG_RENDER_RG : VDG_RENDER_SG;
-				fg_colour = !CSS ? VDG_GREEN : VDG_BRIGHT_ORANGE;
-				bg_colour = !CSS ? VDG_DARK_GREEN : VDG_DARK_ORANGE;
-			} else {
-				render_mode = GM0 ? VDG_RENDER_RG : VDG_RENDER_CG;
-				fg_colour = !CSS ? VDG_GREEN : VDG_WHITE;
-				bg_colour = !CSS ? VDG_DARK_GREEN : VDG_BLACK;
-			}
-		}
-
-		if (is_32byte) {
-			switch (render_mode) {
-			case VDG_RENDER_SG:
-				*(pixel) = (vram_sg_data&0x80) ? s_fg_colour : s_bg_colour;
-				*(pixel+1) = (vram_sg_data&0x40) ? s_fg_colour : s_bg_colour;
-				break;
-			case VDG_RENDER_CG:
-				*(pixel) = *(pixel+1) = cg_colours + ((vram_g_data & 0xc0) >> 6);
-				break;
-			case VDG_RENDER_RG:
-				*(pixel) = (vram_g_data&0x80) ? fg_colour : bg_colour;
-				*(pixel+1) = (vram_g_data&0x40) ? fg_colour : bg_colour;
-				break;
-			}
-			pixel += 2;
-			beam_pos += 2;
-		} else {
-			switch (render_mode) {
-			case VDG_RENDER_SG:
-				*(pixel) = *(pixel+1) = (vram_sg_data&0x80) ? s_fg_colour : s_bg_colour;
-				*(pixel+2) = *(pixel+3) = (vram_sg_data&0x40) ? s_fg_colour : s_bg_colour;
-				break;
-			case VDG_RENDER_CG:
-				*(pixel) = *(pixel+1) = *(pixel+2) = *(pixel+3) = cg_colours + ((vram_g_data & 0xc0) >> 6);
-				break;
-			case VDG_RENDER_RG:
-				*(pixel) = *(pixel+1) = (vram_g_data&0x80) ? fg_colour : bg_colour;
-				*(pixel+2) = *(pixel+3) = (vram_g_data&0x40) ? fg_colour : bg_colour;
-				break;
-			}
-			pixel += 4;
-			beam_pos += 4;
-		}
-
-		vram_bit -= 2;
-		if (vram_bit == 0) {
-			vram_remaining--;
-			if (vram_remaining == 0) {
-				vdg_fetch_bytes(is_32byte ? 10 : 6, NULL);
-			}
-		}
-		vram_g_data <<= 2;
-		vram_sg_data <<= 2;
-		if (beam_pos >= beam_to)
-			return;
-	}
-
-	while (rborder_remaining > 0) {
-		if ((beam_pos & 7) == 4) {
-			CSS_ = CSS__;
-			nINT_EXT_ = nINT_EXT__;
-		}
-		if (beam_pos == 316) {
-			CSS = CSS_;
-			nINT_EXT = nINT_EXT_;
-		}
-		border_colour = nA_G ? cg_colours : VDG_BLACK;
-		*(pixel++) = border_colour;
-		beam_pos++;
-		rborder_remaining--;
-		if (beam_pos >= beam_to)
-			return;
-	}
 }
 
 void vdg_set_mode(unsigned mode) {

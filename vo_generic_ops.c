@@ -20,14 +20,19 @@
  * into various video module source files and makes use of macros defined in
  * those files (eg, LOCK_SURFACE and XSTEP) */
 
+#include "logging.h"
 #include "machine.h"
 #include "module.h"
+#include "vdg.h"
 #include "vdg_palette.h"
 
-static Pixel *pixel;
+#define PASTE2(a,b) a##b
+#define PASTE(a,b) PASTE2(a,b)
+
 static Pixel vdg_colour[12];
 static Pixel artifact_5bit[2][32];
 static Pixel artifact_simple[2][4];
+static Pixel *pixel;
 
 /* Map VDG palette entry */
 static Pixel map_palette_entry(int i) {
@@ -127,25 +132,18 @@ static void alloc_colours(void) {
 }
 
 /* Render colour line using palette */
-static void render_scanline(uint8_t *scanline_data) {
-	scanline_data += ((VDG_tLB / 2) - 32);
-	LOCK_SURFACE;
-	for (int i = 320; i; i--) {
-		*pixel = vdg_colour[*(scanline_data++)];
-		pixel += XSTEP;
-	}
-	UNLOCK_SURFACE;
-	pixel += NEXTLINE;
+static void render_scanline(void) {
+	pixel += (320 * XSTEP) + NEXTLINE;
+	vdg_output = pixel;
 }
 
 /* Render artifacted colours - simple 4-colour lookup */
-static void render_ccr_simple(uint8_t *scanline_data) {
+static void render_ccr_simple(void) {
 	int phase = xroar_machine_config->cross_colour_phase - 1;
-	scanline_data += ((VDG_tLB / 2) - 32);
-	LOCK_SURFACE;
-	for (int i = 160; i; i--) {
-		uint8_t c0 = *(scanline_data++);
-		uint8_t c1 = *(scanline_data++);
+	uint8_t *src = vdg_pixel_buffer;
+	for (unsigned i = 0; i < 160; i++) {
+		uint8_t c0 = *(src++);
+		uint8_t c1 = *(src++);
 		if (c0 == VDG_BLACK || c0 == VDG_WHITE) {
 			int aindex = ((c0 != VDG_BLACK) ? 2 : 0)
 			             | ((c1 != VDG_BLACK) ? 1 : 0);
@@ -156,26 +154,25 @@ static void render_ccr_simple(uint8_t *scanline_data) {
 		}
 		pixel += 2 * XSTEP;
 	}
-	UNLOCK_SURFACE;
 	pixel += NEXTLINE;
 }
 
 /* Render artifacted colours - 5-bit lookup table */
-static void render_ccr_5bit(uint8_t *scanline_data) {
+static void render_ccr_5bit(void) {
 	int phase = xroar_machine_config->cross_colour_phase - 1;
-	scanline_data += ((VDG_tLB / 2) - 32);
-	LOCK_SURFACE;
 	int aindex = 0;
-	for (int i = -2; i < 2; i++) {
-		aindex = (aindex << 1) & 31;
-		if (*(scanline_data + i) != VDG_BLACK)
-			aindex |= 1;
-	}
-	for (int i = 320; i; i--) {
-		aindex = (aindex << 1) & 31;
-		if (*(scanline_data + 2) != VDG_BLACK)
-			aindex |= 1;
-		uint8_t c = *(scanline_data++);
+	uint8_t *src = vdg_pixel_buffer;
+	aindex = (*src != VDG_BLACK) ? 14 : 0;
+	aindex |= (*(src + 1) != VDG_BLACK) ? 1 : 0;
+	for (unsigned i = 0; i < 320; i++) {
+		if (i < 318) {
+			aindex = (aindex << 1) & 31;
+			if (*(src + 2) != VDG_BLACK)
+				aindex |= 1;
+		} else {
+			aindex = ((aindex << 1) & 30) | (aindex & 1);
+		}
+		uint8_t c = *(src++);
 		if (c == VDG_BLACK || c == VDG_WHITE) {
 			*pixel = artifact_5bit[phase][aindex];
 		} else {
@@ -184,18 +181,21 @@ static void render_ccr_5bit(uint8_t *scanline_data) {
 		pixel += XSTEP;
 		phase ^= 1;
 	}
-	UNLOCK_SURFACE;
 	pixel += NEXTLINE;
 }
 
 static void update_cross_colour_phase(void) {
 	if (xroar_machine_config->cross_colour_phase == CROSS_COLOUR_OFF) {
 		video_module->render_scanline = render_scanline;
+		vdg_output = pixel;
+		PASTE(vdg_set_output_, RENDERER)(vdg_colour);
 	} else {
 		if (xroar_opt_ccr == CROSS_COLOUR_SIMPLE) {
 			video_module->render_scanline = render_ccr_simple;
 		} else {
 			video_module->render_scanline = render_ccr_5bit;
 		}
+		vdg_output = vdg_pixel_buffer;
+		vdg_set_output_uint8(vdg_dummy_palette);
 	}
 }
