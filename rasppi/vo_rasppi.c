@@ -134,6 +134,8 @@ static void vsync(void) {
 	VC_RECT_T src_rect;
 	VC_RECT_T dst_rect;
 
+	// note to self: check out vc_dispmanx_element_change_source
+
 	DISPMANX_RECT_SET(&dst_rect, 0, 0, OVL_WIDTH, OVL_HEIGHT);
 	(void)vc_dispmanx_resource_write_data(dispman_resource, VC_IMAGE_RGB565, pitch, overlay, &dst_rect);
 	dispman_update = vc_dispmanx_update_start(10);
