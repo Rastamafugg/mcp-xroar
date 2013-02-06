@@ -18,14 +18,13 @@
 
 #define _POSIX_C_SOURCE 200809L
 
-#include "config.h"
-
+#include <stdint.h>
 #include <stdlib.h>
 #include <time.h>
 #include <bcm_host.h>
 #include <ilclient.h>
 
-#include "types.h"
+#include "config.h"
 
 #include "logging.h"
 #include "machine.h"

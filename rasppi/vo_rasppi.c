@@ -18,26 +18,25 @@
 
 #define _POSIX_C_SOURCE 200809L
 
-#include "config.h"
-
 #include <assert.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <bcm_host.h>
 #include "portalib/glib.h"
 
-#include "types.h"
+#include "config.h"
 
 #include "logging.h"
 #include "module.h"
 #include "vdg.h"
 #include "xroar.h"
 
-static int init(void);
+static _Bool init(void);
 static void shutdown(void);
 static void alloc_colours(void);
 static void vsync(void);
-static void render_scanline(uint8_t *scanline_data);
+static void render_scanline(void);
 
 VideoModule video_rasppi_module = {
 	.common = { .name = "rasppi", .description = "Raspberry Pi video",
@@ -50,6 +49,7 @@ VideoModule video_rasppi_module = {
 /* Define stuff required for vo_generic_ops and include it */
 
 typedef uint16_t Pixel;
+#define RENDERER uint16
 #define MAPCOLOUR(r,g,b) ( (((r) & 0xf8) << 8) | (((g) & 0xfc) << 3) | (((b) & 0xf8) >> 3))
 #define VIDEO_SCREENBASE (overlay)
 #define XSTEP 1
@@ -86,12 +86,13 @@ static uint32_t vc_image_ptr;
 
 static int pitch;
 
-static int init(void) {
+static _Bool init(void) {
 	bcm_host_init();
 
 	pitch = ALIGN_UP(OVL_WIDTH * 2, 32);
 	overlay = g_malloc(pitch * OVL_HEIGHT * sizeof(Pixel));
 	alloc_colours();
+	vdg_set_output_uint16(vdg_colour);
 	pixel = VIDEO_TOPLEFT + VIDEO_VIEWPORT_YOFFSET;
 
 	DISPMANX_MODEINFO_T info;
@@ -111,12 +112,12 @@ static int init(void) {
 	DISPMANX_RECT_SET(&dst_rect, 0, 0, screen_width, screen_height);
 	dispman_element = vc_dispmanx_element_add(dispman_update, dispman_display, 2000, &dst_rect, dispman_resource, &src_rect, DISPMANX_PROTECTION_NONE, NULL, 0, 0);
 
-	pixel = VIDEO_TOPLEFT + VIDEO_VIEWPORT_YOFFSET;
-	return 0;
+	vsync();
+	return 1;
 
 failed:
 	shutdown();
-	return 1;
+	return 0;
 }
 
 static void shutdown(void) {
@@ -146,4 +147,6 @@ static void vsync(void) {
 	(void)vc_dispmanx_update_submit_sync(dispman_update);
 
 	pixel = VIDEO_TOPLEFT + VIDEO_VIEWPORT_YOFFSET;
+	if (xroar_machine_config->cross_colour_phase == CROSS_COLOUR_OFF)
+		vdg_output = pixel;
 }

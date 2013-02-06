@@ -18,10 +18,9 @@
 
 #define _POSIX_C_SOURCE 200809L
 
-#include "config.h"
-
 #include <fcntl.h>
 #include <linux/kd.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,7 +28,7 @@
 #include <unistd.h>
 #include <sys/ioctl.h>
 
-#include "types.h"
+#include "config.h"
 
 #include "events.h"
 #include "input.h"
@@ -40,7 +39,7 @@
 #include "printer.h"
 #include "xroar.h"
 
-static int init(void);
+static _Bool init(void);
 static void shutdown(void);
 static void update_kbd_translate(void);
 
@@ -90,7 +89,7 @@ static void do_poll(void *);
 static struct termios tty_attr_old;
 static int old_keyboard_mode;
 
-static int init(void) {
+static _Bool init(void) {
 	struct termios tty_attr;
 	int flags;
 
@@ -101,7 +100,7 @@ static int init(void) {
 
 	/* save old keyboard mode */
 	if (ioctl(0, KDGKBMODE, &old_keyboard_mode) < 0) {
-		return 1;
+		return 0;
 	}
 
 	tcgetattr(0, &tty_attr_old);
@@ -116,12 +115,12 @@ static int init(void) {
 
 	poll_event = event_new(do_poll, NULL);
 	if (poll_event == NULL) {
-		return 1;
+		return 0;
 	}
 	poll_event->at_tick = event_current_tick + (OSCILLATOR_RATE / 200);
 	event_queue(&UI_EVENT_LIST, poll_event);
 
-	return 0;
+	return 1;
 }
 
 static void shutdown(void) {

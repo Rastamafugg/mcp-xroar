@@ -18,7 +18,6 @@
 
 #include <stdlib.h>
 
-#include "types.h"
 #include "module.h"
 
 extern FileReqModule filereq_null_module;
