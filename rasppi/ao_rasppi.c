@@ -34,14 +34,14 @@
 #include "xroar.h"
 #include "rasppi/rasppi_audio.h"
 
-static int init(void);
+static _Bool init(void);
 static void shutdown(void);
-static void flush_frame(void *buffer);
+static void *write_buffer(void *buffer);
 
 SoundModule sound_rasppi_module = {
 	.common = { .name = "rasppi", .description = "Raspberry Pi audio",
 		    .init = init, .shutdown = shutdown },
-	.flush_frame = flush_frame,
+	.write_buffer = write_buffer,
 };
 
 static AUDIOPLAY_STATE_T *state = NULL;
@@ -51,26 +51,29 @@ static int channels;
 static unsigned int fragment_samples;
 static int fragment_size;
 
-static int init(void) {
+static _Bool init(void) {
+	const char *device = xroar_opt_ao_device ? xroar_opt_ao_device : "local";
 	sample_rate = 48000;
 	channels = 1;
 	fragment_samples = 1024;
-	fragment_size = fragment_samples * channels * sizeof(uint16_t);
+	unsigned nframes = fragment_samples * channels;
+	fragment_size = nframes * sizeof(uint16_t);
 	if (audioplay_create(&state, sample_rate, channels, 16, 4, fragment_size) != 0)
-		goto failed;
-//	if (audioplay_set_dest(state, "local") != 0)
-//		goto failed;
+		goto cleanup;
+	if (audioplay_set_dest(state, device) != 0)
+		goto cleanup_audioplay;
 
-	sound_init(sample_rate, channels, SOUND_FMT_S16_LE, fragment_samples);
-	//LOG_DEBUG(2, "\t%dms (%d samples) buffer\n", (delay * 1000) / sample_rate, delay);
+	uint8_t *next_buffer = audioplay_get_buffer(state);
+	sound_init(next_buffer, SOUND_FMT_S16_LE, sample_rate, channels, nframes);
+	return 1;
 
-	return 0;
-failed:
+cleanup_audioplay:
 	if (state) {
 		audioplay_delete(state);
 		state = NULL;
 	}
-	return 1;
+cleanup:
+	return 0;
 }
 
 static void shutdown(void) {
@@ -78,9 +81,9 @@ static void shutdown(void) {
 	state = NULL;
 }
 
-static void flush_frame(void *buffer) {
+static void *write_buffer(void *buffer) {
 	struct timespec elapsed, tv;
-	uint8_t *buf;
+	uint8_t *next_buffer;
 
 	do {
 		uint32_t latency = audioplay_get_latency(state);
@@ -94,10 +97,9 @@ static void flush_frame(void *buffer) {
 				tv.tv_nsec = elapsed.tv_nsec;
 			} while (nanosleep(&tv, &elapsed) && errno == EINTR);
 		}
-	} while ((buf = audioplay_get_buffer(state)) == NULL);
+	} while ((next_buffer = audioplay_get_buffer(state)) == NULL);
 
-	memcpy(buf, buffer, fragment_size);
-
-	audioplay_play_buffer(state, buf, fragment_size);
-	return;
+	if (buffer)
+		audioplay_play_buffer(state, buffer, fragment_size);
+	return next_buffer;
 }
