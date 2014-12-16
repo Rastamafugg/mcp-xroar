@@ -2416,3 +2416,50 @@ void xroar_cfg_print_string_list(_Bool all, char const *opt, struct slist *l) {
 	}
 	printf("# %s undefined\n", opt);
 }
+
+#ifdef ANDROID
+
+/* Java Native Interface function for Android SDL 1.2 port */
+#include <jni.h>
+
+jboolean Java_uk_org_six809_xroar_MainActivity_xroarLoadFileByType(JNIEnv* env, jclass clazz, jstring filename, jint autorun)
+{
+	int ret;
+	const char *utf8 = (*env)->GetStringUTFChars(env, filename, 0);
+
+	ret = xroar_load_file_by_type(utf8, autorun);
+	if (ret)
+		return JNI_FALSE;
+	return JNI_TRUE;
+}
+
+jboolean Java_uk_org_six809_xroar_MainActivity_xroarSetLoadFile(JNIEnv* env, jclass clazz, jstring filename, jint autorun)
+{
+	const char *utf8 = (*env)->GetStringUTFChars(env, filename, 0);
+
+	if (utf8 && *utf8) {
+		if (autorun)
+			autorun_loaded_file = 1;
+		add_load(utf8);
+		return JNI_TRUE;
+	}
+	return JNI_FALSE;
+}
+
+jboolean Java_uk_org_six809_xroar_MainActivity_xroarKeyboardQueueBasic(JNIEnv* env, jclass clazz, jstring string_to_type)
+{
+	const char *utf8 = (*env)->GetStringUTFChars(env, string_to_type, 0);
+
+	keyboard_queue_basic((char*)utf8);
+	return JNI_TRUE;
+}
+
+jboolean Java_uk_org_six809_xroar_MainActivity_xroarTypeCommand(JNIEnv* env, jclass clazz, jstring string_to_type)
+{
+	const char *utf8 = (*env)->GetStringUTFChars(env, string_to_type, 0);
+
+	type_command((char*)utf8);
+	return JNI_TRUE;
+}
+
+#endif
