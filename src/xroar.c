@@ -2440,7 +2440,7 @@ jboolean Java_uk_org_six809_xroar_MainActivity_xroarSetLoadFile(JNIEnv* env, jcl
 	if (utf8 && *utf8) {
 		if (autorun)
 			autorun_loaded_file = 1;
-		add_load(utf8);
+		xconfig_set_option(xroar_options, "load", (char *)utf8);
 		return JNI_TRUE;
 	}
 	return JNI_FALSE;
@@ -2458,7 +2458,7 @@ jboolean Java_uk_org_six809_xroar_MainActivity_xroarTypeCommand(JNIEnv* env, jcl
 {
 	const char *utf8 = (*env)->GetStringUTFChars(env, string_to_type, 0);
 
-	type_command((char*)utf8);
+	xconfig_set_option(xroar_options, "type", (char *)utf8);
 	return JNI_TRUE;
 }
 
