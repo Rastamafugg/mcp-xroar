@@ -18,17 +18,30 @@
 
 #else
 
-#include <stdio.h>
+#ifndef ANDROID
 
-/* Log levels:
- * 0 - Quiet, 1 - Info, 2 - Events, 3 - Debug */
+#include <stdio.h>
 
 #define LOG_DEBUG(l,...) do { if (log_level >= l) { fprintf(stderr, __VA_ARGS__); } } while (0)
 #define LOG_PRINT(...) printf(__VA_ARGS__)
 #define LOG_WARN(...) fprintf(stderr, "WARNING: " __VA_ARGS__)
 #define LOG_ERROR(...) fprintf(stderr, "ERROR: " __VA_ARGS__)
 
+#else
+
+#include <android/log.h>
+
+#define LOG_DEBUG(l,...) do { if (log_level >= l) { __android_log_print(ANDROID_LOG_INFO, "XRoar", __VA_ARGS__); } } while (0)
+#define LOG_PRINT(...) __android_log_print(ANDROID_LOG_INFO, "XRoar", __VA_ARGS__)
+#define LOG_WARN(...) __android_log_print(ANDROID_LOG_WARN, "XRoar", __VA_ARGS__)
+#define LOG_ERROR(...) __android_log_print(ANDROID_LOG_ERROR, "XRoar", __VA_ARGS__)
+
 #endif
+
+#endif
+
+/* Log levels:
+ * 0 - Quiet, 1 - Info, 2 - Events, 3 - Debug */
 
 extern int log_level;
 
