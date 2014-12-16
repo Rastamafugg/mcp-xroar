@@ -530,6 +530,10 @@ _Bool xroar_init(int argc, char **argv) {
 	if (ret != XCONFIG_OK) {
 		exit(EXIT_FAILURE);
 	}
+	if (conffile) {
+		LOG_DEBUG(2, "Using configuration file %s\n", conffile);
+		free(conffile);
+	}
 	// Set a default ROM search path if required.
 	if (!xroar_rom_path) {
 		char const *env = getenv("XROAR_ROM_PATH");
