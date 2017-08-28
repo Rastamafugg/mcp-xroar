@@ -93,6 +93,8 @@ static const float source_offset_v[NUM_SOURCES][3] = {
 	{ 0.0, 0.0, 3.9 }  // Single-bit
 };
 
+static float bus_level = 0.0;
+
 // Computed by set_volume().  Defaults to scale at full volume.
 static unsigned scale = 6971;
 
@@ -340,7 +342,6 @@ void sound_update(void) {
 	last_cycle = event_current_tick;
 
 	/* Mix internal sound sources to bus */
-	float bus_level = 0.0;
 	unsigned sindex = sbs_enabled ? (sbs_level ? 2 : 1) : 0;
 	enum sound_source source;
 	if (mux_enabled) {
@@ -358,12 +359,12 @@ void sound_update(void) {
 			bus_level = cart_level;
 			break;
 		}
-	} else {
-		source = SOURCE_SINGLE_BIT;
-		bus_level = 0.0;
+		bus_level = (bus_level * source_gain_v[source][sindex])
+				 + source_offset_v[source][sindex];
+	} else if (sindex > 0) {
+		// single-bit enabled
+		bus_level = source_offset_v[SOURCE_SINGLE_BIT][sindex];
 	}
-	bus_level = (bus_level * source_gain_v[source][sindex])
-			 + source_offset_v[source][sindex];
 
 	/* Feed back bus level to single bit pin */
 	DELEGATE_SAFE_CALL1(sound_sbs_feedback, sbs_enabled || bus_level >= 1.414);
