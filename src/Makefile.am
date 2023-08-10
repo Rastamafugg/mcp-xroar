@@ -242,7 +242,6 @@ xroar_SOURCES += \
 
 BUILT_SOURCES += \
 	gtk3/gtk3.gresource.c
-endif
 
 GTK3_RESOURCES = \
 	gtk3/application.ui \
@@ -326,6 +325,10 @@ if UI_FLTK
 xroar_CPPFLAGS += -I$(top_srcdir)/cfltk/include
 xroar_CFLAGS += $(FLTK_CFLAGS)
 xroar_LDADD += $(top_builddir)/cfltk/libcfltk.a $(FLTK_LIBS) -lstdc++
+xroar_SOURCES += \
+	fltk/ui_fltk.h fltk/ui_fltk.c \
+	fltk/vo_fltk.c \
+	fltk/keyboard_fltk.c
 endif
 
 # SDL2 user interface

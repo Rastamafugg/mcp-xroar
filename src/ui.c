@@ -62,6 +62,7 @@ struct module *filereq_module = NULL;
 
 extern struct ui_module ui_gtk3_module;
 extern struct ui_module ui_gtk2_module;
+extern struct ui_module ui_fltk_module;
 extern struct ui_module ui_null_module;
 extern struct ui_module ui_windows32_module;
 extern struct ui_module ui_wasm_module;
@@ -75,6 +76,9 @@ static struct ui_module * const default_ui_module_list[] = {
 #ifdef HAVE_GTKGL
 	&ui_gtk2_module,
 #endif
+#endif
+#ifdef HAVE_FLTK
+	&ui_fltk_module,
 #endif
 #ifdef WINDOWS32
 	&ui_windows32_module,
