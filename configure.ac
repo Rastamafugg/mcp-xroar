@@ -19,7 +19,7 @@ AC_CANONICAL_HOST
 AM_PROG_AR
 AC_PROG_CC
 AC_PROG_OBJC
-#AC_PROG_CXX
+AC_PROG_CXX
 AC_PROG_INSTALL
 AC_PROG_RANLIB
 
@@ -99,6 +99,9 @@ AC_ARG_WITH([gtkgl],
 	AS_HELP_STRING([--without-gtkgl], [don't test for GtkGLExt]) )
 test "x$with_gtk2" = "xno" && with_gtkgl=no
 
+AC_ARG_WITH([fltk],
+	AS_HELP_STRING([--without-fltk], [don't test for FLTK-1.3]) )
+
 AC_ARG_WITH([sdl2],
 	AS_HELP_STRING([--without-sdl2], [don't test for SDL2]) )
 
@@ -164,6 +167,10 @@ AC_ARG_ENABLE([gdb_target],
 unset with_opengl
 
 #'
+
+AC_ARG_WITH([fltk-prefix],
+	AS_HELP_STRING([--with-fltk-prefix=PFX], [Prefix where FLTK is installed (optional)]),
+	fltk_prefix="$withval", fltk_prefix="" )
 
 ### Optional emulated hardware
 
@@ -255,6 +262,7 @@ AM_COND_IF([WASM], [
 		test -z "$no_x" && no_x=yes
 		test -z "$with_gtk3" && with_gtk3=no
 		test -z "$with_gtk2" && with_gtk2=no
+		test -z "$with_fltk" && with_fltk=no
 		test -z "$with_opengl" && with_opengl=no
 		test -z "$with_cocoa" && with_cocoa=no
 		test -z "$with_alsa" && with_alsa=no
@@ -531,7 +539,7 @@ AM_COND_IF([GTK3], [AC_DEFINE([HAVE_GTK3], 1, [Use GTK+ 3])])
 test -n "$have_gtk3" && with_gtk2=no
 test -n "$have_gtk3" && with_gtkgl=no
 
-### GTK+ 2
+### GTK+-2
 
 AS_IF([test "x$with_gtk2" != "xno"], [
 		PKG_CHECK_MODULES([GTK2], [gtk+-2.0], :, :) ], :)
@@ -586,6 +594,50 @@ int main(int argc, char **argv) { gtk_gl_init(&argc, &argv); return 0; }
 
 AM_CONDITIONAL([GTKGL], [test -n "$have_gtkgl"])
 AM_COND_IF([GTKGL], [AC_DEFINE([HAVE_GTKGL], 1, [Use GtkGLExt])])
+
+### FLTK-1.4
+
+unset have_fltk
+AS_IF([test "x$with_fltk" != "xno"], [
+		as_save_PATH="$PATH"
+		if test "x$prefix" != xNONE; then
+			PATH="$prefix/bin:$prefix/usr/bin:$PATH"
+		fi
+		if test "x$fltk_prefix" != x; then
+			PATH="$fltk_prefix/bin:$fltk_prefix/usr/bin:$PATH"
+		fi
+		AC_PATH_PROG(FLTK_CONFIG, fltk-config, no, [$PATH])
+		PATH="$as_save_PATH"
+		if test "$FLTK_CONFIG" != "no"; then
+			OLD_CXXFLAGS="$CXXFLAGS"
+			OLD_LIBS="$LIBS"
+			CXXFLAGS="$CXXFLAGS `$FLTK_CONFIG --use-images --use-gl --cxxflags`"
+			LIBS="$LIBS `$FLTK_CONFIG --use-images --use-gl --ldflags`"
+			AC_MSG_CHECKING([if FLTK is usable])
+			AC_LANG_PUSH([C++])
+			AC_LINK_IFELSE([AC_LANG_SOURCE([
+#include <FL/Fl.H>
+#include <FL/Fl_Window.H>
+int main(int argc, char **argv) {
+  Fl_Window win(500, 500, "Hello World!");
+  win.show();
+  return Fl::run();
+}
+					])], [
+				AC_MSG_RESULT([yes])
+				have_fltk=1
+				FLTK_CXXFLAGS=`$FLTK_CONFIG --use-images --use-gl --cxxflags`
+				FLTK_LIBS=`$FLTK_CONFIG --use-images --use-gl --ldflags`
+				], [AC_MSG_RESULT([no])] )
+			AC_LANG_POP()
+			CXXFLAGS="$OLD_CXXFLAGS"
+			LIBS="$OLD_LIBS"
+		fi
+	])
+AM_CONDITIONAL([UI_FLTK], [test -n "$have_fltk"])
+AM_COND_IF([UI_FLTK], [AC_DEFINE([HAVE_FLTK], 1, [Use FLTK])])
+AC_SUBST(FLTK_CXXFLAGS)
+AC_SUBST(FLTK_LIBS)
 
 ### OpenGL
 
@@ -824,6 +876,7 @@ AC_DEFINE_UNQUOTED([RC_REV_MINOR], [$RC_REV_MINOR], [Snapshot minor])
 
 AC_CONFIG_FILES([Makefile
                  portalib/Makefile
+                 cfltk/Makefile
                  src/Makefile
                  doc/xroar.1
                  doc/Makefile

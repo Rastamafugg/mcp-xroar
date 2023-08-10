@@ -8,8 +8,14 @@ EXTRA_DIST = \
 	COPYING.LGPL \
 	top-config.h
 
-SUBDIRS = portalib src doc
-DIST_SUBDIRS = tools portalib src doc
+SUBDIRS = portalib
+DIST_SUBDIRS = tools portalib cfltk src doc
+
+if UI_FLTK
+SUBDIRS += cfltk
+endif
+
+SUBDIRS += src doc
 
 clean-local:
 	rm -f a.wasm

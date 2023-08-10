@@ -320,6 +320,14 @@ gtk2/gtk2.gresource.c: gtk2/gtk2.gresource.tmp
 	echo "#include \"top-config.h\"" > $@
 	cat $< >> $@
 
+# FLTK user interface
+
+if UI_FLTK
+xroar_CPPFLAGS += -I$(top_srcdir)/cfltk/include
+xroar_CFLAGS += $(FLTK_CFLAGS)
+xroar_LDADD += $(top_builddir)/cfltk/libcfltk.a $(FLTK_LIBS) -lstdc++
+endif
+
 # SDL2 user interface
 
 if UI_SDL2
