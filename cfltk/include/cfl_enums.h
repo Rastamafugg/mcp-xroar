@@ -1,6 +1,8 @@
 #ifndef __CFL_ENUMS_H__
 #define __CFL_ENUMS_H__
 
+// Define this before including if you want the event name list
+#ifdef WANT_FL_EVENTNAMES
 static const char *Fl_EventNames[] = {
     "Fl_Event_None",
     "Fl_Event_Push",
@@ -32,6 +34,7 @@ static const char *Fl_EventNames[] = {
     "Fl_Event_ZoomEvent",
     "Fl_Event_Resize",
 };
+#endif
 
 enum Fl_BrowserType {
     Fl_BrowserType_Normal = 0,
