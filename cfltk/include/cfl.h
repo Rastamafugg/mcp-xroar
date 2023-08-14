@@ -11,6 +11,8 @@ typedef struct Fl_Widget_Tracker Fl_Widget_Tracker;
 
 typedef void (*Fl_Awake_Handler)(void *data);
 
+void Fl_arg(int, char **, int *);
+
 int Fl_run(void);
 
 int Fl_check(void);

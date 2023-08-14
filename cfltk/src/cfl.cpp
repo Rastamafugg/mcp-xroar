@@ -46,6 +46,13 @@ class Buffer {
 } android_buffer;
 #endif
 
+void Fl_arg(int argc, char **argv, int *i) {
+    int ri = i ? *i : 0;
+    Fl::arg(argc, argv, ri);
+    if (i)
+        *i = ri;
+}
+
 int Fl_run(void) {
     return Fl::run();
 }
