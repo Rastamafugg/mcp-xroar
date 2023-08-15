@@ -81,7 +81,14 @@ struct ui_fltk_interface {
 		int8_t fkey_to_dkey[3][256];  // 00xx, FExx, FFxx
 		_Bool fkey_preempt[3][256];  // 00xx, FExx, FFxx
 	} keyboard;
+
+	// About window
+	Fl_Window *about;
 };
+
+// General-purpose window close - set data to window pointer
+
+void ui_fltk_close_window(Fl_Widget *w, void *data);
 
 // Video output
 

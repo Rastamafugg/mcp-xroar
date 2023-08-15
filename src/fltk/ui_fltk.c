@@ -23,6 +23,7 @@
 #include <FL/fl_config.h>  // just for FLTK_USE_X11 macro really
 
 #include "cfl.h"
+#include "cfl_button.h"
 #include "cfl_enums.h"
 #include "cfl_group.h"
 #include "cfl_box.h"
@@ -56,13 +57,13 @@ struct ui_module ui_fltk_module = {
 
 // Menu callbacks
 
-static void quit(Fl_Widget *w, void *data);
 static void inverse_text(Fl_Widget *w, void *data);
 static void swap_joysticks(Fl_Widget *w, void *data);
 static void soft_reset(Fl_Widget *w, void *data);
 static void hard_reset(Fl_Widget *w, void *data);
 static void keyboard_translation(Fl_Widget *w, void *data);
 static void rate_limit(Fl_Widget *w, void *data);
+static void about(Fl_Widget *w, void *data);
 
 // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 
@@ -142,8 +143,7 @@ static void *ui_fltk_new(void *cfg) {
 
 	Fl_Window *form;
 	form = ui_fltk->form = Fl_Window_new_wh(ow, oh + MENUBAR_HEIGHT, "XRoar");
-	// Reuse menu callback for window close callback
-	Fl_Window_set_callback(form, quit, ui_fltk);
+	Fl_Window_set_callback(form, ui_fltk_close_window, form);
 
 	Fl_Window_begin(form);
 
@@ -152,7 +152,7 @@ static void *ui_fltk_new(void *cfg) {
 	ui_fltk->menubar = Fl_Sys_Menu_Bar_new(0, 0, ow, MENUBAR_HEIGHT, "");
 
 	// File menu
-	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "&File/&Quit", Fl_Shortcut_Ctrl | 'q', quit, ui_fltk, 0);
+	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "&File/&Quit", Fl_Shortcut_Ctrl | 'q', ui_fltk_close_window, form, 0);
 
 	// View menu
 	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "&View/&Inverse Text", Fl_Shortcut_Ctrl | Fl_Shortcut_Shift | 'i', inverse_text, ui_fltk, Fl_MenuFlag_Toggle);
@@ -165,6 +165,9 @@ static void *ui_fltk_new(void *cfg) {
 	// Tool menu
 	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "&Tool/&Keyboard Translation", Fl_Shortcut_Ctrl | 'z', keyboard_translation, ui_fltk, Fl_MenuFlag_Toggle);
 	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "&Tool/&Rate Limit", Fl_Shortcut_Shift | Fl_Key_F12, rate_limit, ui_fltk, Fl_MenuFlag_Toggle);
+
+	// Help menu
+	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "&Help/&About", 0, about, ui_fltk, 0);
 
 	Fl_Sys_Menu_Bar_set_box(ui_fltk->menubar, Fl_BoxType_UpBox);  // or Fl_BoxType_FlatBox?
 	Fl_Pack_add(vpack, (Fl_Widget *)ui_fltk->menubar);
@@ -238,13 +241,15 @@ static void ui_fltk_set_state(void *sptr, int tag, int value, const void *data) 
 
 // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 
-// Menu callbacks
+// General-purpose window close - set data to window pointer
 
-static void quit(Fl_Widget *w, void *data) {
+void ui_fltk_close_window(Fl_Widget *w, void *data) {
 	(void)w;
-	struct ui_fltk_interface *ui_fltk = data;
-	Fl_Window_hide(ui_fltk->form);
+	struct Fl_Window *window = data;
+	Fl_Window_hide(window);
 }
+
+// Menu callbacks
 
 static void inverse_text(Fl_Widget *w, void *data) {
 	(void)w; (void)data;
@@ -274,4 +279,35 @@ static void keyboard_translation(Fl_Widget *w, void *data) {
 static void rate_limit(Fl_Widget *w, void *data) {
 	(void)w; (void)data;
 	xroar_set_ratelimit_latch(1, XROAR_NEXT);
+}
+
+static void about(Fl_Widget *w, void *data) {
+	(void)w;
+	struct ui_fltk_interface *ui_fltk = data;
+	if (!ui_fltk->about) {
+		ui_fltk->about = Fl_Window_new_wh(500, 380, "XRoar " VERSION);
+		Fl_Window_begin(ui_fltk->about);
+		Fl_Box *box = Fl_Box_new(20, 20, 460, 300, "XRoar " VERSION "\n"
+"\n"
+"Copyright © " PACKAGE_YEAR " Ciaran Anscomb <xroar@@6809.org.uk>\n"
+"\n"
+"XRoar is free software; you can redistribute it and/or modify it under "
+"the terms of the GNU General Public License as published by the Free Free "
+"Software Foundation, either version 3 of the License, or (at your option) "
+"any later version.\n"
+"\n"
+"XRoar is distributed in the hope that it will be useful, but WITHOUT "
+"ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or "
+"FITNESS FOR A PARTICULAR PURPOSE.  See the GNU General Public License "
+"for more details.\n"
+"\n"
+"You should have received a copy of the GNU General Public License along "
+"with XRoar.  If not, see <https://www.gnu.org/licenses/>.");
+		Fl_Box_set_align(box, Fl_Align_Inside | Fl_Align_Top | Fl_Align_Left | Fl_Align_Wrap);
+
+		Fl_Button *button = Fl_Button_new(410, 340, 70, 20, "Close");
+		Fl_Button_set_callback(button, ui_fltk_close_window, ui_fltk->about);
+		Fl_Window_end(ui_fltk->about);
+	}
+	Fl_Window_show(ui_fltk->about);
 }
