@@ -92,6 +92,8 @@ void Fl_Menu_Item_set_label_size(Fl_Menu_Item *, int a);
 
 int Fl_Menu_Item_value(Fl_Menu_Item *);
 
+void Fl_Menu_Item_set_value(Fl_Menu_Item *, int v);
+
 void Fl_Menu_Item_set(Fl_Menu_Item *);
 
 void Fl_Menu_Item_clear(Fl_Menu_Item *);

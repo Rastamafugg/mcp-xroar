@@ -247,6 +247,10 @@ int Fl_Menu_Item_value(Fl_Menu_Item *self) {
     return ret;
 }
 
+void Fl_Menu_Item_set_value(Fl_Menu_Item *self, int v) {
+    LOCK(self->value(v));
+}
+
 void Fl_Menu_Item_set(Fl_Menu_Item *self) {
     LOCK(self->set());
 }
