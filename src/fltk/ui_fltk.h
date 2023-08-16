@@ -90,6 +90,10 @@ struct ui_fltk_interface {
 
 void ui_fltk_close_window(Fl_Widget *w, void *data);
 
+// File requester
+
+void *filereq_fltk_new(void *sptr);
+
 // Video output
 
 struct vo_fltk_interface *vo_fltk_new(struct ui_fltk_interface *ui_fltk,

@@ -44,12 +44,24 @@ static void ui_fltk_free(void *sptr);
 static void ui_fltk_run(void *sptr);
 static void ui_fltk_set_state(void *sptr, int tag, int value, const void *data);
 
+extern struct module filereq_fltk_module;
+extern struct module filereq_cli_module;
+extern struct module filereq_null_module;
+
+static struct module * const fltk_filereq_module_list[] = {
+	&filereq_fltk_module,
+#ifdef HAVE_CLI
+	&filereq_cli_module,
+#endif
+	&filereq_null_module,
+	NULL
+};
+
 struct ui_module ui_fltk_module = {
 	.common = { .name = "fltk", .description = "FLTK UI",
 		.new = ui_fltk_new,
 	},
-	//.filereq_module_list = fltk_filereq_module_list,
-	//.vo_module_list = fltk_vo_module_list,
+	.filereq_module_list = fltk_filereq_module_list,
 	//.joystick_module_list = fltk_js_modlist,
 };
 
@@ -79,6 +91,9 @@ static void *ui_fltk_new(void *cfg) {
 	ui->free = DELEGATE_AS0(void, ui_fltk_free, ui_fltk);
 	ui->run = DELEGATE_AS0(void, ui_fltk_run, ui_fltk);
 	ui->update_state = DELEGATE_AS3(void, int, int, cvoidp, ui_fltk_set_state, ui_fltk);
+
+	// Flag which file requester belongs to this UI
+	ui->filereq_module = &filereq_fltk_module;
 
 	Fl_init_all();
 

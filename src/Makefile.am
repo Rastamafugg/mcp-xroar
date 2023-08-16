@@ -239,6 +239,7 @@ xroar_SOURCES += \
 	gtk3/ui_gtk3.c \
 	gtk3/video_options.c gtk3/video_options.h \
 	gtk3/vo_gtk3.c
+endif
 
 BUILT_SOURCES += \
 	gtk3/gtk3.gresource.c
@@ -328,6 +329,7 @@ xroar_LDADD += $(top_builddir)/cfltk/libcfltk.a $(FLTK_LIBS) -lstdc++
 xroar_SOURCES += \
 	fltk/ui_fltk.h fltk/ui_fltk.c \
 	fltk/vo_fltk.c \
+	fltk/filereq_fltk.c \
 	fltk/keyboard_fltk.c
 endif
 
