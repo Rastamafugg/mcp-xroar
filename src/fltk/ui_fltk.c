@@ -67,6 +67,8 @@ static void about(Fl_Widget *w, void *data);
 
 // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 
+static char **dummy_argv = NULL;
+
 static void *ui_fltk_new(void *cfg) {
 	struct ui_cfg *ui_cfg = cfg;
 
@@ -97,24 +99,12 @@ static void *ui_fltk_new(void *cfg) {
 		Fl_set_screen_scale(i, 1.0);
 	}
 
-	// Determine initial geometry.
-	//
-	// Well, do our best anyway.  FLTK actually fudges coordinates to
-	// "ensure border is on screen" despite the fact that should up to the
-	// window manager.  We can sort of bodge undoing that that for the
-	// negatives (offset from right or bottom), but not much we can do
-	// about offsets from left or top.
-	//
-	// Our bodge assumes a border width (where it counts: right and bottom)
-	// of 1, which is a shonky assumption in itself.  FLTK would need the
-	// ability to set window gravity to do this properly (again, the window
-	// manager should do the right thing with such information).  TODO:
-	// maybe there's some driver-specific stuff exposed that means I could
-	// do this for it?
+	// Set up a fake "-geometry" option to be used later by
+	// Fl_Window_show_with_args().
 
 	int dummy_argc = 0;
-	char **dummy_argv = xmalloc(4 * sizeof(char *));
 	if (ui_cfg->vo_cfg.geometry) {
+		dummy_argv = xmalloc(4 * sizeof(char *));
 		dummy_argv[0] = xstrdup("xroar");
 		dummy_argv[1] = xstrdup("-geometry");
 		dummy_argv[2] = xstrdup(ui_cfg->vo_cfg.geometry);
@@ -200,6 +190,8 @@ static void *ui_fltk_new(void *cfg) {
 static void ui_fltk_free(void *sptr) {
 	struct ui_fltk_interface *ui_fltk = sptr;
 	Fl_Window_hide(ui_fltk->form);
+	if (dummy_argv)
+		free(dummy_argv);
 	free(ui_fltk);
 }
 
