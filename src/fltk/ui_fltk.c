@@ -69,6 +69,10 @@ struct ui_module ui_fltk_module = {
 
 // Menu callbacks
 
+static void run(Fl_Widget *w, void *data);
+static void load(Fl_Widget *w, void *data);
+static void save_snapshot(Fl_Widget *w, void *data);
+static void screenshot(Fl_Widget *w, void *data);
 static void inverse_text(Fl_Widget *w, void *data);
 static void swap_joysticks(Fl_Widget *w, void *data);
 static void soft_reset(Fl_Widget *w, void *data);
@@ -157,6 +161,10 @@ static void *ui_fltk_new(void *cfg) {
 	ui_fltk->menubar = Fl_Sys_Menu_Bar_new(0, 0, ow, MENUBAR_HEIGHT, "");
 
 	// File menu
+	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "&File/&Run", Fl_Shortcut_Ctrl | Fl_Shortcut_Shift | 'l', run, form, 0);
+	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "&File/&Load", Fl_Shortcut_Ctrl | 'l', load, form, Fl_MenuFlag_MenuDivider);
+	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "&File/&Save", Fl_Shortcut_Ctrl | 's', save_snapshot, form, Fl_MenuFlag_MenuDivider);
+	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "&File/Screenshot to PNG", Fl_Shortcut_Ctrl | Fl_Shortcut_Shift | 's', screenshot, form, Fl_MenuFlag_MenuDivider);
 	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "&File/&Quit", Fl_Shortcut_Ctrl | 'q', ui_fltk_close_window, form, 0);
 
 	// View menu
@@ -257,6 +265,26 @@ void ui_fltk_close_window(Fl_Widget *w, void *data) {
 }
 
 // Menu callbacks
+
+static void run(Fl_Widget *w, void *data) {
+	(void)w; (void)data;
+	xroar_run_file();
+}
+
+static void load(Fl_Widget *w, void *data) {
+	(void)w; (void)data;
+	xroar_load_file();
+}
+
+static void save_snapshot(Fl_Widget *w, void *data) {
+	(void)w; (void)data;
+	xroar_save_snapshot();
+}
+
+static void screenshot(Fl_Widget *w, void *data) {
+	(void)w; (void)data;
+	xroar_screenshot();
+}
 
 static void inverse_text(Fl_Widget *w, void *data) {
 	(void)w; (void)data;
