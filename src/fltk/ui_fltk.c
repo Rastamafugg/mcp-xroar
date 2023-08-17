@@ -19,6 +19,7 @@
 #include "top-config.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 #include <FL/fl_config.h>  // just for FLTK_USE_X11 macro really
 
@@ -31,10 +32,13 @@
 #include "cfl_widget.h"
 #include "cfl_window.h"
 
+#include "slist.h"
 #include "xalloc.h"
 
+#include "cart.h"
 #include "events.h"
 #include "logging.h"
+#include "machine.h"
 #include "ui.h"
 #include "ui_fltk.h"
 #include "xroar.h"
@@ -43,6 +47,8 @@ static void *ui_fltk_new(void *cfg);
 static void ui_fltk_free(void *sptr);
 static void ui_fltk_run(void *sptr);
 static void ui_fltk_set_state(void *sptr, int tag, int value, const void *data);
+static void ui_fltk_update_machine_menu(void *sptr);
+static void ui_fltk_update_cartridge_menu(void *sptr);
 
 extern struct module filereq_fltk_module;
 extern struct module filereq_cli_module;
@@ -67,6 +73,10 @@ struct ui_module ui_fltk_module = {
 
 // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 
+static void set_menu_checkbox(Fl_Sys_Menu_Bar *menubar, const char *pathname, int value);
+static void set_menu_radio_button(Fl_Sys_Menu_Bar *menubar, const char *pathname, void *data);
+static void set_menu_radio_button_str(Fl_Sys_Menu_Bar *menubar, const char *pathname, char *data);
+
 // Menu callbacks
 
 static void run(Fl_Widget *w, void *data);
@@ -74,6 +84,8 @@ static void load(Fl_Widget *w, void *data);
 static void save_snapshot(Fl_Widget *w, void *data);
 static void screenshot(Fl_Widget *w, void *data);
 static void inverse_text(Fl_Widget *w, void *data);
+static void set_machine(Fl_Widget *w, void *data);
+static void set_cart(Fl_Widget *w, void *data);
 static void swap_joysticks(Fl_Widget *w, void *data);
 static void soft_reset(Fl_Widget *w, void *data);
 static void hard_reset(Fl_Widget *w, void *data);
@@ -95,6 +107,8 @@ static void *ui_fltk_new(void *cfg) {
 	ui->free = DELEGATE_AS0(void, ui_fltk_free, ui_fltk);
 	ui->run = DELEGATE_AS0(void, ui_fltk_run, ui_fltk);
 	ui->update_state = DELEGATE_AS3(void, int, int, cvoidp, ui_fltk_set_state, ui_fltk);
+	ui->update_machine_menu = DELEGATE_AS0(void, ui_fltk_update_machine_menu, ui_fltk);
+	ui->update_cartridge_menu = DELEGATE_AS0(void, ui_fltk_update_cartridge_menu, ui_fltk);
 
 	// Flag which file requester belongs to this UI
 	ui->filereq_module = &filereq_fltk_module;
@@ -161,23 +175,28 @@ static void *ui_fltk_new(void *cfg) {
 	ui_fltk->menubar = Fl_Sys_Menu_Bar_new(0, 0, ow, MENUBAR_HEIGHT, "");
 
 	// File menu
-	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "&File/&Run", Fl_Shortcut_Ctrl | Fl_Shortcut_Shift | 'l', run, form, 0);
-	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "&File/&Load", Fl_Shortcut_Ctrl | 'l', load, form, Fl_MenuFlag_MenuDivider);
-	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "&File/&Save", Fl_Shortcut_Ctrl | 's', save_snapshot, form, Fl_MenuFlag_MenuDivider);
-	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "&File/Screenshot to PNG", Fl_Shortcut_Ctrl | Fl_Shortcut_Shift | 's', screenshot, form, Fl_MenuFlag_MenuDivider);
-	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "&File/&Quit", Fl_Shortcut_Ctrl | 'q', ui_fltk_close_window, form, 0);
+	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "&File/&Run\t", Fl_Shortcut_Ctrl | Fl_Shortcut_Shift | 'l', run, form, 0);
+	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "&File/&Load\t", Fl_Shortcut_Ctrl | 'l', load, form, Fl_MenuFlag_MenuDivider);
+	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "&File/&Save\t", Fl_Shortcut_Ctrl | 's', save_snapshot, form, Fl_MenuFlag_MenuDivider);
+	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "&File/Screenshot to PNG\t", Fl_Shortcut_Ctrl | Fl_Shortcut_Shift | 's', screenshot, form, Fl_MenuFlag_MenuDivider);
+	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "&File/&Quit\t", Fl_Shortcut_Ctrl | 'q', ui_fltk_close_window, form, 0);
 
 	// View menu
-	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "&View/&Inverse Text", Fl_Shortcut_Ctrl | Fl_Shortcut_Shift | 'i', inverse_text, ui_fltk, Fl_MenuFlag_Toggle);
+	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "&View/&Inverse Text\t", Fl_Shortcut_Ctrl | Fl_Shortcut_Shift | 'i', inverse_text, ui_fltk, Fl_MenuFlag_Toggle);
 
 	// Hardware menu
-	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/Swap _Joysticks", Fl_Shortcut_Ctrl | Fl_Shortcut_Shift | 'j', swap_joysticks, ui_fltk, Fl_MenuFlag_MenuDivider);
+	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/&Machine", 0, NULL, NULL, Fl_MenuFlag_Submenu | Fl_MenuFlag_MenuDivider);
+	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/&Cartridge", 0, NULL, NULL, Fl_MenuFlag_Submenu | Fl_MenuFlag_MenuDivider);
+	//Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/&Keyboard Map", 0, NULL, NULL, Fl_MenuFlag_Submenu | Fl_MenuFlag_MenuDivider);
+	//Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/&Right Joystick", 0, NULL, NULL, Fl_MenuFlag_Submenu);
+	//Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/&Left Joystick", 0, NULL, NULL, Fl_MenuFlag_Submenu);
+	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/Swap &Joysticks", Fl_Shortcut_Ctrl | Fl_Shortcut_Shift | 'j', swap_joysticks, ui_fltk, Fl_MenuFlag_MenuDivider);
 	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/&Soft Reset", Fl_Shortcut_Ctrl | 'r', soft_reset, ui_fltk, 0);
 	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/&Hard Reset", Fl_Shortcut_Ctrl | Fl_Shortcut_Shift | 'r', hard_reset, ui_fltk, 0);
 
 	// Tool menu
-	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "&Tool/&Keyboard Translation", Fl_Shortcut_Ctrl | 'z', keyboard_translation, ui_fltk, Fl_MenuFlag_Toggle);
-	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "&Tool/&Rate Limit", Fl_Shortcut_Shift | Fl_Key_F12, rate_limit, ui_fltk, Fl_MenuFlag_Toggle);
+	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "&Tool/&Keyboard Translation\t", Fl_Shortcut_Ctrl | 'z', keyboard_translation, ui_fltk, Fl_MenuFlag_Toggle);
+	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "&Tool/&Rate Limit\t", Fl_Shortcut_Shift | Fl_Key_F12, rate_limit, ui_fltk, Fl_MenuFlag_Toggle);
 
 	// Help menu
 	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "&Help/&About", 0, about, ui_fltk, 0);
@@ -201,6 +220,9 @@ static void *ui_fltk_new(void *cfg) {
 	// Expose video interface
 	ui_fltk->vo_fltk = vo_fltk;
 	ui->vo_interface = &vo_fltk->vo_opengl.vo;
+
+	ui_fltk_update_machine_menu(ui_fltk);
+	ui_fltk_update_cartridge_menu(ui_fltk);
 
 	// Show window
 	Fl_Window_show_with_args(form, dummy_argc, dummy_argv);
@@ -231,27 +253,137 @@ static void ui_fltk_run(void *sptr) {
 static void ui_fltk_set_state(void *sptr, int tag, int value, const void *data) {
 	struct ui_fltk_interface *ui_fltk = sptr;
 	(void)data;
-	Fl_Menu_Item *menu_item;
 
 	switch (tag) {
+	case ui_tag_machine:
+		set_menu_radio_button(ui_fltk->menubar, "H&ardware/&Machine", (void *)(intptr_t)value);
+		break;
+
+	case ui_tag_cartridge:
+		set_menu_radio_button(ui_fltk->menubar, "H&ardware/&Cartridge", (void *)(intptr_t)value);
+		break;
+
 	case ui_tag_vdg_inverse:
-		menu_item = Fl_Sys_Menu_Bar_get_item(ui_fltk->menubar, "&View/&Inverse Text");
-		Fl_Menu_Item_set_value(menu_item, value);
+		set_menu_checkbox(ui_fltk->menubar, "&View/&Inverse Text\t", value);
 		break;
 
 	case ui_tag_kbd_translate:
-		menu_item = Fl_Sys_Menu_Bar_get_item(ui_fltk->menubar, "&Tool/&Keyboard Translation");
-		Fl_Menu_Item_set_value(menu_item, value);
+		set_menu_checkbox(ui_fltk->menubar, "&Tool/&Keyboard Translation\t", value);
 		break;
 
 	case ui_tag_ratelimit:
-		menu_item = Fl_Sys_Menu_Bar_get_item(ui_fltk->menubar, "&Tool/&Rate Limit");
-		Fl_Menu_Item_set_value(menu_item, value);
+		set_menu_checkbox(ui_fltk->menubar, "&Tool/&Rate Limit\t", value);
 		break;
 
 	default:
 		break;
 	}
+}
+
+static void ui_fltk_update_machine_menu(void *sptr) {
+	struct ui_fltk_interface *ui_fltk = sptr;
+
+	// Find index of Machine submenu
+	int submenu_index = Fl_Sys_Menu_Bar_find_index(ui_fltk->menubar, "H&ardware/&Machine");
+	if (submenu_index == -1)
+		return;
+
+	// Get list of machine configs (reversed)
+	struct slist *mcl = slist_reverse(slist_copy(machine_config_list()));
+
+	// Clear submenu
+	Fl_Sys_Menu_Bar_clear_submenu(ui_fltk->menubar, submenu_index);
+
+	// Insert each in turn after the submenu index.  Reversed list means
+	// they now appear in order.
+	for (struct slist *iter = mcl; iter; iter = iter->next) {
+		struct machine_config *mc = iter->data;
+		Fl_Sys_Menu_Bar_insert(ui_fltk->menubar, submenu_index+1, xstrdup(mc->description), 0, set_machine, (void *)(intptr_t)mc->id, Fl_MenuFlag_Radio);
+	}
+	slist_free(mcl);
+}
+
+static void ui_fltk_update_cartridge_menu(void *sptr) {
+	struct ui_fltk_interface *ui_fltk = sptr;
+
+	// Find index of Machine submenu
+	int submenu_index = Fl_Sys_Menu_Bar_find_index(ui_fltk->menubar, "H&ardware/&Cartridge");
+	if (submenu_index == -1)
+		return;
+
+	// Get list of cart configs (reversed)
+	struct slist *ccl = slist_reverse(slist_copy(cart_config_list()));
+
+	// Clear submenu
+	Fl_Sys_Menu_Bar_clear_submenu(ui_fltk->menubar, submenu_index);
+
+	// Insert each in turn after the submenu index.  Reversed list means
+	// they now appear in order.
+	for (struct slist *iter = ccl; iter; iter = iter->next) {
+		struct cart_config *cc = iter->data;
+		Fl_Sys_Menu_Bar_insert(ui_fltk->menubar, submenu_index+1, xstrdup(cc->description), 0, set_cart, (void *)(intptr_t)cc->id, Fl_MenuFlag_Radio);
+	}
+	slist_free(ccl);
+
+	// Final "None" entry appears at the top.
+	Fl_Sys_Menu_Bar_insert(ui_fltk->menubar, submenu_index+1, xstrdup("None"), 0, set_cart, (void *)(intptr_t)-1, Fl_MenuFlag_Radio);
+}
+
+// - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+
+// Find menu item and update checkbox state
+
+static void set_menu_checkbox(Fl_Sys_Menu_Bar *menubar, const char *pathname, int value) {
+	Fl_Menu_Item *item = Fl_Sys_Menu_Bar_get_item(menubar, pathname);
+	Fl_Menu_Item_set_value(item, value);
+}
+
+static int cmp_intptr(void *a, void *b) {
+	if ((intptr_t)a < (intptr_t)b)
+		return -1;
+	if ((intptr_t)a > (intptr_t)b)
+		return 1;
+	return 0;
+}
+
+static int cmp_string_with_null(void *a, void *b) {
+	if (!a && !b)
+		return 0;
+	if (!a)
+		return -1;
+	if (!b)
+		return 1;
+	return strcmp((char *)a, (char *)b);
+}
+
+// Find menu item in group of radio entries and setonly() one where user_data == id
+
+static void set_menu_radio_button_cmp(Fl_Sys_Menu_Bar *menubar, const char *pathname, void *data, int (*cmp)(void *,void *)) {
+	int size = Fl_Sys_Menu_Bar_size(menubar);
+	int submenu_index = Fl_Sys_Menu_Bar_find_index(menubar, pathname);
+	if (submenu_index < 0 || submenu_index >= size)
+		return;
+	for (int index = submenu_index + 1; index < size; index++) {
+		Fl_Menu_Item *item = (Fl_Menu_Item *)Fl_Sys_Menu_Bar_at(menubar, index);
+		if (!item || !Fl_Menu_Item_radio(item))
+			return;
+		if (cmp(Fl_Menu_Item_user_data(item), data) == 0) {
+			Fl_Sys_Menu_Bar_setonly(menubar, item);
+			return;
+		}
+	}
+}
+
+// Set radio button identified by intptr_t cast to void *
+
+static void set_menu_radio_button(Fl_Sys_Menu_Bar *menubar, const char *pathname, void *data) {
+	set_menu_radio_button_cmp(menubar, pathname, data, cmp_intptr);
+}
+
+// Set radio button identified by string, NULLs comparing as equal
+
+static void set_menu_radio_button_str(Fl_Sys_Menu_Bar *menubar, const char *pathname, char *data) {
+	set_menu_radio_button_cmp(menubar, pathname, data, cmp_string_with_null);
 }
 
 // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
@@ -289,6 +421,19 @@ static void screenshot(Fl_Widget *w, void *data) {
 static void inverse_text(Fl_Widget *w, void *data) {
 	(void)w; (void)data;
 	xroar_set_vdg_inverted_text(0, XROAR_NEXT);
+}
+
+static void set_machine(Fl_Widget *w, void *data) {
+	(void)w;
+	int val = (intptr_t)data;
+	xroar_set_machine(1, val);
+}
+
+static void set_cart(Fl_Widget *w, void *data) {
+	(void)w;
+	int val = (intptr_t)data;
+	struct cart_config *cc = cart_config_by_id(val);
+	xroar_set_cart(1, cc ? cc->name : NULL);
 }
 
 static void swap_joysticks(Fl_Widget *w, void *data) {
