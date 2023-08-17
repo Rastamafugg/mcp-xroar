@@ -36,6 +36,7 @@
 #include "xalloc.h"
 
 #include "cart.h"
+#include "dkbd.h"
 #include "events.h"
 #include "logging.h"
 #include "machine.h"
@@ -86,6 +87,7 @@ static void screenshot(Fl_Widget *w, void *data);
 static void inverse_text(Fl_Widget *w, void *data);
 static void set_machine(Fl_Widget *w, void *data);
 static void set_cart(Fl_Widget *w, void *data);
+static void set_keymap(Fl_Widget *w, void *data);
 static void swap_joysticks(Fl_Widget *w, void *data);
 static void soft_reset(Fl_Widget *w, void *data);
 static void hard_reset(Fl_Widget *w, void *data);
@@ -187,7 +189,13 @@ static void *ui_fltk_new(void *cfg) {
 	// Hardware menu
 	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/&Machine", 0, NULL, NULL, Fl_MenuFlag_Submenu | Fl_MenuFlag_MenuDivider);
 	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/&Cartridge", 0, NULL, NULL, Fl_MenuFlag_Submenu | Fl_MenuFlag_MenuDivider);
-	//Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/&Keyboard Map", 0, NULL, NULL, Fl_MenuFlag_Submenu | Fl_MenuFlag_MenuDivider);
+	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/&Keyboard Map", 0, NULL, NULL, Fl_MenuFlag_Submenu | Fl_MenuFlag_MenuDivider);
+	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/&Keyboard Map/Dragon Layout", 0, set_keymap, (void *)(intptr_t)dkbd_layout_dragon, Fl_MenuFlag_Radio);
+	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/&Keyboard Map/Dragon 200-E Layout", 0, set_keymap, (void *)(intptr_t)dkbd_layout_dragon200e, Fl_MenuFlag_Radio);
+	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/&Keyboard Map/CoCo Layout", 0, set_keymap, (void *)(intptr_t)dkbd_layout_coco, Fl_MenuFlag_Radio);
+	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/&Keyboard Map/CoCo 3 Layout", 0, set_keymap, (void *)(intptr_t)dkbd_layout_coco3, Fl_MenuFlag_Radio);
+	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/&Keyboard Map/MC-10 Layout", 0, set_keymap, (void *)(intptr_t)dkbd_layout_mc10, Fl_MenuFlag_Radio);
+	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/&Keyboard Map/Alice Layout", 0, set_keymap, (void *)(intptr_t)dkbd_layout_alice, Fl_MenuFlag_Radio);
 	//Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/&Right Joystick", 0, NULL, NULL, Fl_MenuFlag_Submenu);
 	//Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/&Left Joystick", 0, NULL, NULL, Fl_MenuFlag_Submenu);
 	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/Swap &Joysticks", Fl_Shortcut_Ctrl | Fl_Shortcut_Shift | 'j', swap_joysticks, ui_fltk, Fl_MenuFlag_MenuDivider);
@@ -265,6 +273,10 @@ static void ui_fltk_set_state(void *sptr, int tag, int value, const void *data) 
 
 	case ui_tag_vdg_inverse:
 		set_menu_checkbox(ui_fltk->menubar, "&View/&Inverse Text\t", value);
+		break;
+
+	case ui_tag_keymap:
+		set_menu_radio_button(ui_fltk->menubar, "H&ardware/&Keyboard Map", (void *)(intptr_t)value);
 		break;
 
 	case ui_tag_kbd_translate:
@@ -434,6 +446,12 @@ static void set_cart(Fl_Widget *w, void *data) {
 	int val = (intptr_t)data;
 	struct cart_config *cc = cart_config_by_id(val);
 	xroar_set_cart(1, cc ? cc->name : NULL);
+}
+
+static void set_keymap(Fl_Widget *w, void *data) {
+	(void)w;
+	int val = (intptr_t)data;
+	xroar_set_keyboard_type(0, val);
 }
 
 static void swap_joysticks(Fl_Widget *w, void *data) {
