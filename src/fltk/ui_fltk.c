@@ -88,6 +88,8 @@ static void inverse_text(Fl_Widget *w, void *data);
 static void set_machine(Fl_Widget *w, void *data);
 static void set_cart(Fl_Widget *w, void *data);
 static void set_keymap(Fl_Widget *w, void *data);
+static void set_joy_right(Fl_Widget *w, void *data);
+static void set_joy_left(Fl_Widget *w, void *data);
 static void swap_joysticks(Fl_Widget *w, void *data);
 static void soft_reset(Fl_Widget *w, void *data);
 static void hard_reset(Fl_Widget *w, void *data);
@@ -196,8 +198,16 @@ static void *ui_fltk_new(void *cfg) {
 	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/&Keyboard Map/CoCo 3 Layout", 0, set_keymap, (void *)(intptr_t)dkbd_layout_coco3, Fl_MenuFlag_Radio);
 	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/&Keyboard Map/MC-10 Layout", 0, set_keymap, (void *)(intptr_t)dkbd_layout_mc10, Fl_MenuFlag_Radio);
 	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/&Keyboard Map/Alice Layout", 0, set_keymap, (void *)(intptr_t)dkbd_layout_alice, Fl_MenuFlag_Radio);
-	//Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/&Right Joystick", 0, NULL, NULL, Fl_MenuFlag_Submenu);
-	//Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/&Left Joystick", 0, NULL, NULL, Fl_MenuFlag_Submenu);
+	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/&Right Joystick/None", 0, set_joy_right, NULL, Fl_MenuFlag_Radio);
+	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/&Right Joystick/Joystick 0", 0, set_joy_right, "joy0", Fl_MenuFlag_Radio);
+	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/&Right Joystick/Joystick 1", 0, set_joy_right, "joy1", Fl_MenuFlag_Radio);
+	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/&Right Joystick/Keyboard", 0, set_joy_right, "kjoy0", Fl_MenuFlag_Radio);
+	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/&Right Joystick/Mouse", 0, set_joy_right, "mjoy0", Fl_MenuFlag_Radio);
+	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/&Left Joystick/None", 0, set_joy_left, NULL, Fl_MenuFlag_Radio);
+	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/&Left Joystick/Joystick 0", 0, set_joy_left, "joy0", Fl_MenuFlag_Radio);
+	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/&Left Joystick/Joystick 1", 0, set_joy_left, "joy1", Fl_MenuFlag_Radio);
+	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/&Left Joystick/Keyboard", 0, set_joy_left, "kjoy0", Fl_MenuFlag_Radio);
+	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/&Left Joystick/Mouse", 0, set_joy_left, "mjoy0", Fl_MenuFlag_Radio);
 	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/Swap &Joysticks", Fl_Shortcut_Ctrl | Fl_Shortcut_Shift | 'j', swap_joysticks, ui_fltk, Fl_MenuFlag_MenuDivider);
 	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/&Soft Reset", Fl_Shortcut_Ctrl | 'r', soft_reset, ui_fltk, 0);
 	Fl_Sys_Menu_Bar_add(ui_fltk->menubar, "H&ardware/&Hard Reset", Fl_Shortcut_Ctrl | Fl_Shortcut_Shift | 'r', hard_reset, ui_fltk, 0);
@@ -277,6 +287,14 @@ static void ui_fltk_set_state(void *sptr, int tag, int value, const void *data) 
 
 	case ui_tag_keymap:
 		set_menu_radio_button(ui_fltk->menubar, "H&ardware/&Keyboard Map", (void *)(intptr_t)value);
+		break;
+
+	case ui_tag_joy_right:
+		set_menu_radio_button_str(ui_fltk->menubar, "H&ardware/&Right Joystick", (char *)data);
+		break;
+
+	case ui_tag_joy_left:
+		set_menu_radio_button_str(ui_fltk->menubar, "H&ardware/&Left Joystick", (char *)data);
 		break;
 
 	case ui_tag_kbd_translate:
@@ -452,6 +470,16 @@ static void set_keymap(Fl_Widget *w, void *data) {
 	(void)w;
 	int val = (intptr_t)data;
 	xroar_set_keyboard_type(0, val);
+}
+
+static void set_joy_right(Fl_Widget *w, void *data) {
+	(void)w;
+	xroar_set_joystick(0, 0, (char *)data);
+}
+
+static void set_joy_left(Fl_Widget *w, void *data) {
+	(void)w;
+	xroar_set_joystick(0, 1, (char *)data);
 }
 
 static void swap_joysticks(Fl_Widget *w, void *data) {
