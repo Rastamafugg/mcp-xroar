@@ -138,6 +138,9 @@
         LOCK(auto ret = self->item_pathname(temp, 256, item);                                      \
              if (ret == 0) strncpy(pathname, temp, strlen(temp) + 1););                            \
         return ret;                                                                                \
+    }                                                                                              \
+    void widget##_setonly(widget *self, Fl_Menu_Item *item) {                                      \
+	    LOCK(self->setonly(item));                                                             \
     }
 
 WIDGET_CLASS(Fl_Menu_Bar)

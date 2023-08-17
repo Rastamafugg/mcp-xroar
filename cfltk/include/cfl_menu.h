@@ -38,7 +38,8 @@ extern "C" {
     int widget##_down_box(const widget *self);                                                     \
     void widget##_global(widget *self);                                                            \
     int widget##_item_pathname(const widget *self, char *pathname, int pathnamelen,                \
-                               const Fl_Menu_Item *item);
+                               const Fl_Menu_Item *item);                                          \
+    void widget##_setonly(widget *self, Fl_Menu_Item *item);
 
 typedef struct Fl_Menu_Item Fl_Menu_Item;
 
