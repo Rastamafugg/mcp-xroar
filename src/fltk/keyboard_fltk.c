@@ -18,18 +18,60 @@
 
 #include "top-config.h"
 
+// For strsep()
+#define _DEFAULT_SOURCE
+#define _BSD_SOURCE
+#define _DARWIN_C_SOURCE
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
 #include "cfl.h"
 #include "cfl_enums.h"
 
 #include "array.h"
+#include "xalloc.h"
 
 #include "dkbd.h"
+#include "joystick.h"
 #include "keyboard.h"
 #include "logging.h"
 #include "printer.h"
 #include "ui_fltk.h"
 #include "vdrive.h"
 #include "xroar.h"
+
+static struct joystick_axis *configure_axis(char *, unsigned);
+static struct joystick_button *configure_button(char *, unsigned);
+static void unmap_axis(struct joystick_axis *axis);
+static void unmap_button(struct joystick_button *button);
+
+struct joystick_submodule fltk_js_submod_keyboard = {
+	.name = "keyboard",
+	.configure_axis = configure_axis,
+	.configure_button = configure_button,
+	.unmap_axis = unmap_axis,
+	.unmap_button = unmap_button,
+};
+
+struct axis {
+        int key0, key1;
+        unsigned value;
+};
+
+struct button {
+        int key;
+        _Bool value;
+};
+
+#define MAX_AXES (4)
+#define MAX_BUTTONS (4)
+
+static struct axis *enabled_axis[MAX_AXES];
+static struct button *enabled_button[MAX_BUTTONS];
+
+// - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 
 struct fkey_dkey_mapping {
 	int fkey;
@@ -68,9 +110,9 @@ static struct fkey_dkey_mapping fkey_dkey_default[] = {
 	{ Fl_Key_Tab, DSCAN_RIGHT, 1 },
 
 	// CoCo 3
-	//{ MODE, DSCAN_ALT, 1 },
+	{ 0xfe03, DSCAN_ALT, 1 },  // not defined by FLTK, but reported (in X11)
 	{ Fl_Key_AltR, DSCAN_ALT, 1 },
-	//{ CAPSLOCK, DSCAN_CTRL, 1 },
+	{ Fl_Key_CapsLock, DSCAN_CTRL, 1 },
 	{ Fl_Key_MetaL, DSCAN_CTRL, 1 },
 	{ Fl_Key_MetaR, DSCAN_CTRL, 1 },
 	{ Fl_Key_F1, DSCAN_F1, 1 },
@@ -125,6 +167,31 @@ int ui_fltk_keypress(struct ui_fltk_interface *ui_fltk) {
 	int fkey = Fl_event_key();
 	int fstate = Fl_event_state();
 
+	if (logging.debug_ui & LOG_UI_KBD_EVENT) {
+		LOG_PRINT("fltk.key press   key=%04x\n", fkey);
+	}
+
+	for (unsigned i = 0; i < MAX_AXES; i++) {
+		if (enabled_axis[i]) {
+			if (fkey == enabled_axis[i]->key0) {
+				enabled_axis[i]->value = 0;
+				return 1;
+			}
+			if (fkey == enabled_axis[i]->key1) {
+				enabled_axis[i]->value = 65535;
+				return 1;
+			}
+		}
+	}
+	for (unsigned i = 0; i < MAX_BUTTONS; i++) {
+		if (enabled_button[i]) {
+			if (fkey == enabled_button[i]->key) {
+				enabled_button[i]->value = 1;
+				return 1;
+			}
+		}
+	}
+
 	_Bool shift = fstate & Fl_Shortcut_Shift;
 	_Bool control = fstate & Fl_Shortcut_Ctrl;
 
@@ -165,8 +232,33 @@ int ui_fltk_keypress(struct ui_fltk_interface *ui_fltk) {
 
 int ui_fltk_keyrelease(struct ui_fltk_interface *ui_fltk) {
 	int fkey = Fl_event_key();
-	if (fkey == Fl_Key_AltL)
-		return 0;
+
+	if (logging.debug_ui & LOG_UI_KBD_EVENT) {
+		LOG_PRINT("fltk.key release key=%04x\n", fkey);
+	}
+
+	for (unsigned i = 0; i < MAX_AXES; i++) {
+		if (enabled_axis[i]) {
+			if (fkey == enabled_axis[i]->key0) {
+				if (enabled_axis[i]->value < 32768)
+					enabled_axis[i]->value = 32256;
+				break;
+			}
+			if (fkey == enabled_axis[i]->key1) {
+				if (enabled_axis[i]->value >= 32768)
+					enabled_axis[i]->value = 33280;
+				break;
+			}
+		}
+	}
+	for (unsigned i = 0; i < MAX_BUTTONS; i++) {
+		if (enabled_button[i]) {
+			if (fkey == enabled_button[i]->key) {
+				enabled_button[i]->value = 0;
+				break;
+			}
+		}
+	}
 
 	switch (fkey) {
 	case Fl_Key_F12:
@@ -316,4 +408,108 @@ static void emulator_command(struct ui_fltk_interface *ui_fltk, int fkey, _Bool 
 	default:
 		break;
 	}
+}
+
+// - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+
+static unsigned read_axis(struct axis *a) {
+        return a->value;
+}
+
+static _Bool read_button(struct button *b) {
+        return b->value;
+}
+
+static int get_key_by_name(const char *name) {
+	// XXX ok how do we do this in FLTK?
+	/*
+	if (isdigit(name[0]))
+		return strtol(name, NULL, 0);
+	for (int i = 0; i < SDL_NUM_SCANCODES; i++) {
+		int sym = SDL_GetKeyFromScancode(i);
+		if (0 == c_strcasecmp(name, SDL_GetKeyName(sym)))
+			return sym;
+	}
+	return SDL_SCANCODE_UNKNOWN;
+	*/
+	return 0;
+}
+
+static struct joystick_axis *configure_axis(char *spec, unsigned jaxis) {
+	int key0, key1;
+	// sensible defaults
+	if (jaxis == 0) {
+		key0 = Fl_Key_Left;
+		key1 = Fl_Key_Right;
+	} else {
+		key0 = Fl_Key_Up;
+		key1 = Fl_Key_Down;
+	}
+	char *a0 = NULL;
+	char *a1 = NULL;
+	if (spec) {
+		a0 = strsep(&spec, ",");
+		a1 = spec;
+	}
+	if (a0 && *a0)
+		key0 = get_key_by_name(a0);
+	if (a1 && *a1)
+		key1 = get_key_by_name(a1);
+	struct axis *axis_data = xmalloc(sizeof(*axis_data));
+	axis_data->key0 = key0;
+	axis_data->key1 = key1;
+	axis_data->value = 32256;
+	struct joystick_axis *axis = xmalloc(sizeof(*axis));
+	axis->read = (js_read_axis_func)read_axis;
+	axis->data = axis_data;
+	for (unsigned i = 0; i < MAX_AXES; i++) {
+		if (!enabled_axis[i]) {
+			enabled_axis[i] = axis_data;
+			break;
+		}
+	}
+	return axis;
+}
+
+static struct joystick_button *configure_button(char *spec, unsigned jbutton) {
+	int key = (jbutton == 0) ? Fl_Key_AltL : Fl_Key_MetaL;
+	if (spec && *spec)
+		key = get_key_by_name(spec);
+	struct button *button_data = xmalloc(sizeof(*button_data));
+	button_data->key = key;
+	button_data->value = 0;
+	struct joystick_button *button = xmalloc(sizeof(*button));
+	button->read = (js_read_button_func)read_button;
+	button->data = button_data;
+	for (unsigned i = 0; i < MAX_BUTTONS; i++) {
+		if (!enabled_button[i]) {
+			enabled_button[i] = button_data;
+			break;
+		}
+	}
+	return button;
+}
+
+static void unmap_axis(struct joystick_axis *axis) {
+	if (!axis)
+		return;
+	for (unsigned i = 0; i < MAX_AXES; i++) {
+		if (axis->data == enabled_axis[i]) {
+			enabled_axis[i] = NULL;
+		}
+	}
+	free(axis->data);
+	free(axis);
+}
+
+static void unmap_button(struct joystick_button *button) {
+	if (!button)
+		return;
+	for (unsigned i = 0; i < MAX_BUTTONS; i++) {
+		if (button->data == enabled_button[i]) {
+			enabled_button[i] = NULL;
+		}
+	}
+	free(button->data);
+	free(button);
 }

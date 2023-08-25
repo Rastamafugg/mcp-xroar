@@ -38,6 +38,7 @@
 #include "cart.h"
 #include "dkbd.h"
 #include "events.h"
+#include "joystick.h"
 #include "logging.h"
 #include "machine.h"
 #include "ui.h"
@@ -64,12 +65,32 @@ static struct module * const fltk_filereq_module_list[] = {
 	NULL
 };
 
+// - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
+
+extern struct joystick_submodule fltk_js_submod_keyboard;
+
+static struct joystick_submodule *js_submodlist[] = {
+	&fltk_js_submod_keyboard,
+	//&fltk_js_submod_mouse,
+	NULL
+};
+
+struct joystick_module fltk_js_internal = {
+	.common = { .name = "fltk", .description = "FLTK joystick input" },
+	.submodule_list = js_submodlist,
+};
+
+struct joystick_module * const fltk_js_modlist[] = {
+	&fltk_js_internal,
+	NULL
+};
+
 struct ui_module ui_fltk_module = {
 	.common = { .name = "fltk", .description = "FLTK UI",
 		.new = ui_fltk_new,
 	},
 	.filereq_module_list = fltk_filereq_module_list,
-	//.joystick_module_list = fltk_js_modlist,
+	.joystick_module_list = fltk_js_modlist,
 };
 
 // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
@@ -270,7 +291,6 @@ static void ui_fltk_run(void *sptr) {
 
 static void ui_fltk_set_state(void *sptr, int tag, int value, const void *data) {
 	struct ui_fltk_interface *ui_fltk = sptr;
-	(void)data;
 
 	switch (tag) {
 	case ui_tag_machine:
