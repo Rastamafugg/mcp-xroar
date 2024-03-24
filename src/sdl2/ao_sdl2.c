@@ -233,6 +233,8 @@ static void *new(void *cfg) {
 	aosdl->callback_buffer = NULL;
 
 	aosdl->fragment_buffer = xmalloc(aosdl->fragment_nbytes);
+	int fill = (sample_fmt == SOUND_FMT_U8) ? 0x80 : 0;
+	memset(aosdl->fragment_buffer, fill, aosdl->fragment_nbytes);
 
 	ao->sound_interface = sound_interface_new(NULL, sample_fmt, rate, nchannels, fragment_nframes);
 	if (!ao->sound_interface) {
