@@ -1,3 +1,6 @@
+ * Allow SDL to use WASAPI audio (bug fixed in SDL 2.29.3)
+ * Use queued audio interface in SDL for all platforms
+
 Version 1.5.4, Mon 26 Feb 2024
 
  * Fixed 6309 register-memory bit ops [R. Allen Murphy]
