@@ -1,3 +1,5 @@
+Version 1.5.5, Sun 24 Mar 2024
+
  * Allow SDL to use WASAPI audio (bug fixed in SDL 2.29.3)
  * Use queued audio interface in SDL for all platforms
 
