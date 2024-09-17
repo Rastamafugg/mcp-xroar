@@ -28,22 +28,20 @@
 #include "module.h"
 
 void module_print_list(struct module * const *list) {
-	int i;
 	if (list == NULL || list[0]->name == NULL) {
 		puts("\tNone found.");
 		return;
 	}
-	for (i = 0; list[i]; i++) {
+	for (int i = 0; list[i]; i++) {
 		printf("\t%-10s %s\n", list[i]->name, list[i]->description);
 	}
 }
 
 struct module *module_select(struct module * const *list, const char *name) {
-	int i;
 	if (list == NULL)
 		return NULL;
-	for (i = 0; list[i]; i++) {
-		if (strcmp(list[i]->name, name) == 0)
+	for (int i = 0; list[i]; i++) {
+		if (0 == strcmp(list[i]->name, name))
 			return list[i];
 	}
 	return NULL;
@@ -77,7 +75,6 @@ void *module_init(struct module *module, void *cfg) {
 }
 
 void *module_init_from_list(struct module * const *list, struct module *module, void *cfg) {
-	int i;
 	/* First attempt to initialise selected module (if given) */
 	void *m = module_init(module, cfg);
 	if (m)
@@ -85,7 +82,7 @@ void *module_init_from_list(struct module * const *list, struct module *module, 
 	if (list == NULL)
 		return NULL;
 	/* If that fails, try every *other* module in the list */
-	for (i = 0; list[i]; i++) {
+	for (int i = 0; list[i]; i++) {
 		if (list[i] != module && (m = module_init(list[i], cfg)))
 			return m;
 	}
