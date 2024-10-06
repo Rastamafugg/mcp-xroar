@@ -99,6 +99,7 @@ int screenshot_write_png(const char *filename, struct vo_interface *vo) {
 
 	// finish
 	png_write_end(png_ptr, NULL);
+	png_destroy_write_struct(&png_ptr, &info_ptr);
 	free(line);
 	fclose(f);
 	return 0;
