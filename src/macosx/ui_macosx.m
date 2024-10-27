@@ -236,9 +236,11 @@ int cocoa_super_all_keys = 0;
 		case TAG_FILE_SAVE_SNAPSHOT:
 			xroar_save_snapshot();
 			break;
+#ifdef SCREENSHOT
 		case TAG_FILE_SCREENSHOT:
 			xroar_screenshot();
 			break;
+#endif
 		case TAG_TAPE_INPUT:
 			xroar_insert_input_tape();
 			break;
@@ -739,7 +741,7 @@ static void setup_file_menu(void) {
 	[item release];
 	[tmp release];
 
-#ifdef HAVE_PNG
+#ifdef SCREENSHOT
 	[file_menu addItem:[NSMenuItem separatorItem]];
 
 	tmp = [NSString stringWithFormat:@"Screenshot to PNG%C", 0x2026];
