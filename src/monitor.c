@@ -46,13 +46,16 @@
 #include "cJSON.h"
 #include "logging.h"
 #include "machine.h"
+#include "mc6809/mc6809.h"
 #include "monitor.h"
+#include "part.h"
 #include "xalloc.h"
 
 /* ----------------------------------------------------------------------- */
 
 struct monitor_interface_private {
 	struct machine *machine;
+	struct MC6809 *cpu;
 
 	/* Networking */
 	int listenfd;
@@ -123,9 +126,17 @@ struct monitor_interface *monitor_interface_new(const char *endpoint,
 		return NULL;
 	}
 
+	struct MC6809 *cpu = (struct MC6809 *)part_component_by_id_is_a(&m->part, "CPU", "MC6809");
+	if (!cpu) {
+		LOG_MOD_WARN("monitor", "MC6809 CPU not found - not enabling monitor\n");
+		free(host); free(port);
+		return NULL;
+	}
+
 	struct monitor_interface_private *mip = xmalloc(sizeof(*mip));
 	*mip = (struct monitor_interface_private){0};
 	mip->machine = m;
+	mip->cpu = cpu;
 	mip->listenfd = -1;
 	mip->sockfd = -1;
 	mip->run_state = halt_on_start ? monitor_run_state_halted
@@ -264,7 +275,9 @@ static int send_json(int fd, cJSON *obj) {
 #define RL_EOF       (-1)
 #define RL_OVERFLOW  (-2)
 #define RL_IOERR     (-3)
-#define MONITOR_LINE_MAX 65536
+/* Sized to hold a write_memory request with the full 64 KB payload encoded as
+ * hex (128 KB) plus JSON envelope. */
+#define MONITOR_LINE_MAX (192 * 1024)
 static ssize_t read_line(int fd, char *buf, size_t cap) {
 	size_t n = 0;
 	while (n + 1 < cap) {
@@ -307,6 +320,77 @@ static cJSON *make_reply_envelope(cJSON *id_in) {
 		cJSON_AddNullToObject(env, "id");
 	}
 	return env;
+}
+
+/* ----------------------------------------------------------------------- */
+/* M2 helpers — memory + register access                                    */
+/* ----------------------------------------------------------------------- */
+
+/* Maximum bytes per read_memory / write_memory request (plan §Failure modes). */
+#define MONITOR_RW_MAX_BYTES (64 * 1024)
+
+static int hex_nibble(char c) {
+	if (c >= '0' && c <= '9') return c - '0';
+	if (c >= 'a' && c <= 'f') return 10 + c - 'a';
+	if (c >= 'A' && c <= 'F') return 10 + c - 'A';
+	return -1;
+}
+
+/* Decode a hex string into a freshly-malloc'd byte buffer. Returns 0 on
+ * success and writes *out / *out_len; -1 on bad chars or odd length. */
+static int parse_hex_string(const char *s, uint8_t **out, size_t *out_len) {
+	size_t slen = strlen(s);
+	if (slen & 1) return -1;
+	size_t n = slen / 2;
+	uint8_t *buf = xmalloc(n ? n : 1);
+	for (size_t i = 0; i < n; ++i) {
+		int hi = hex_nibble(s[i * 2]);
+		int lo = hex_nibble(s[i * 2 + 1]);
+		if (hi < 0 || lo < 0) { free(buf); return -1; }
+		buf[i] = (uint8_t)((hi << 4) | lo);
+	}
+	*out = buf;
+	*out_len = n;
+	return 0;
+}
+
+/* Encode bytes as a lowercase hex string. Caller frees. */
+static char *to_hex_string(const uint8_t *bytes, size_t n) {
+	static const char digits[] = "0123456789abcdef";
+	char *s = xmalloc(n * 2 + 1);
+	for (size_t i = 0; i < n; ++i) {
+		s[i * 2]     = digits[bytes[i] >> 4];
+		s[i * 2 + 1] = digits[bytes[i] & 0xF];
+	}
+	s[n * 2] = 0;
+	return s;
+}
+
+static cJSON *make_target_running_error(void) {
+	return make_error(-32001, "target_running");
+}
+
+/* Read an integer field that the client may pass as a JSON number or as a
+ * hex string ("0xFE00" / "FE00"). Returns 0 on success. */
+static int get_int_field(cJSON *obj, const char *name, long *out) {
+	cJSON *v = cJSON_GetObjectItem(obj, name);
+	if (!v) return -1;
+	if (cJSON_IsNumber(v)) {
+		*out = (long)v->valuedouble;
+		return 0;
+	}
+	if (cJSON_IsString(v)) {
+		const char *s = v->valuestring;
+		if (!s) return -1;
+		int base = 10;
+		if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) { s += 2; base = 16; }
+		char *end = NULL;
+		long val = strtol(s, &end, base);
+		if (!end || *end != 0) return -1;
+		*out = val;
+		return 0;
+	}
+	return -1;
 }
 
 /* ----------------------------------------------------------------------- */
@@ -366,6 +450,193 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 
 	if (strcmp(m, "pause") == 0) {
 		monitor_set_state(mip, monitor_run_state_halted);
+		cJSON *env = make_reply_envelope(id);
+		cJSON *result = cJSON_CreateObject();
+		cJSON_AddBoolToObject(result, "ok", 1);
+		cJSON_AddItemToObject(env, "result", result);
+		return send_json(fd, env);
+	}
+
+	/* ----- M2: memory + register access ------------------------------- */
+
+	cJSON *params = cJSON_GetObjectItem(req, "params");
+
+	if (strcmp(m, "read_memory") == 0) {
+		if (!cJSON_IsObject(params)) {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_error(-32602, "missing params"));
+			return send_json(fd, env);
+		}
+		long addr_l = 0, len_l = 0;
+		if (get_int_field(params, "addr", &addr_l) < 0
+		    || get_int_field(params, "length", &len_l) < 0
+		    || addr_l < 0 || addr_l > 0xFFFF
+		    || len_l < 0 || len_l > MONITOR_RW_MAX_BYTES) {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_error(-32602,
+			        "invalid addr/length (0 <= addr <= 0xFFFF, 0 <= length <= 65536)"));
+			return send_json(fd, env);
+		}
+		cJSON *space = cJSON_GetObjectItem(params, "space");
+		const char *space_s = (space && cJSON_IsString(space)) ? space->valuestring : "cpu";
+		if (strcmp(space_s, "cpu") != 0) {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_error(-32602,
+			        "M2 supports space=cpu only (physical arrives in M3)"));
+			return send_json(fd, env);
+		}
+		size_t len = (size_t)len_l;
+		uint8_t *buf = xmalloc(len ? len : 1);
+		uint16_t A = (uint16_t)addr_l;
+		for (size_t i = 0; i < len; ++i) {
+			buf[i] = mip->machine->read_byte(mip->machine, A++, 0);
+		}
+		char *hex = to_hex_string(buf, len);
+		free(buf);
+		cJSON *env = make_reply_envelope(id);
+		cJSON *result = cJSON_CreateObject();
+		cJSON_AddStringToObject(result, "space", "cpu");
+		cJSON_AddNumberToObject(result, "addr", (double)addr_l);
+		cJSON_AddNumberToObject(result, "length", (double)len);
+		cJSON_AddStringToObject(result, "data", hex);
+		cJSON_AddItemToObject(env, "result", result);
+		free(hex);
+		return send_json(fd, env);
+	}
+
+	if (strcmp(m, "write_memory") == 0) {
+		if (monitor_get_state(mip) != monitor_run_state_halted) {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_target_running_error());
+			return send_json(fd, env);
+		}
+		if (!cJSON_IsObject(params)) {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_error(-32602, "missing params"));
+			return send_json(fd, env);
+		}
+		long addr_l = 0;
+		if (get_int_field(params, "addr", &addr_l) < 0
+		    || addr_l < 0 || addr_l > 0xFFFF) {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_error(-32602, "invalid addr"));
+			return send_json(fd, env);
+		}
+		cJSON *space = cJSON_GetObjectItem(params, "space");
+		const char *space_s = (space && cJSON_IsString(space)) ? space->valuestring : "cpu";
+		if (strcmp(space_s, "cpu") != 0) {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_error(-32602,
+			        "M2 supports space=cpu only (physical arrives in M3)"));
+			return send_json(fd, env);
+		}
+		cJSON *data = cJSON_GetObjectItem(params, "data");
+		if (!data || !cJSON_IsString(data) || !data->valuestring) {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_error(-32602, "missing data hex string"));
+			return send_json(fd, env);
+		}
+		uint8_t *bytes = NULL;
+		size_t nbytes = 0;
+		if (parse_hex_string(data->valuestring, &bytes, &nbytes) < 0) {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_error(-32602, "invalid data hex string"));
+			return send_json(fd, env);
+		}
+		if (nbytes > MONITOR_RW_MAX_BYTES || (addr_l + (long)nbytes) > 0x10000) {
+			free(bytes);
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_error(-32602,
+			        "data exceeds 64 KB or wraps past 0xFFFF"));
+			return send_json(fd, env);
+		}
+		uint16_t A = (uint16_t)addr_l;
+		for (size_t i = 0; i < nbytes; ++i) {
+			mip->machine->write_byte(mip->machine, A++, bytes[i]);
+		}
+		free(bytes);
+		cJSON *env = make_reply_envelope(id);
+		cJSON *result = cJSON_CreateObject();
+		cJSON_AddBoolToObject(result, "ok", 1);
+		cJSON_AddNumberToObject(result, "written", (double)nbytes);
+		cJSON_AddItemToObject(env, "result", result);
+		return send_json(fd, env);
+	}
+
+	if (strcmp(m, "read_registers") == 0) {
+		struct MC6809 *cpu = mip->cpu;
+		cJSON *env = make_reply_envelope(id);
+		cJSON *r = cJSON_CreateObject();
+		uint8_t a = MC6809_REG_A(cpu);
+		uint8_t b = MC6809_REG_B(cpu);
+		cJSON_AddNumberToObject(r, "a",  a);
+		cJSON_AddNumberToObject(r, "b",  b);
+		cJSON_AddNumberToObject(r, "d",  (a << 8) | b);
+		cJSON_AddNumberToObject(r, "cc", cpu->reg_cc);
+		cJSON_AddNumberToObject(r, "dp", cpu->reg_dp);
+		cJSON_AddNumberToObject(r, "x",  cpu->reg_x);
+		cJSON_AddNumberToObject(r, "y",  cpu->reg_y);
+		cJSON_AddNumberToObject(r, "u",  cpu->reg_u);
+		cJSON_AddNumberToObject(r, "s",  cpu->reg_s);
+		cJSON_AddNumberToObject(r, "pc", cpu->reg_pc);
+		cJSON_AddItemToObject(env, "result", r);
+		return send_json(fd, env);
+	}
+
+	if (strcmp(m, "write_registers") == 0) {
+		if (monitor_get_state(mip) != monitor_run_state_halted) {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_target_running_error());
+			return send_json(fd, env);
+		}
+		if (!cJSON_IsObject(params)) {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_error(-32602, "missing params"));
+			return send_json(fd, env);
+		}
+		struct MC6809 *cpu = mip->cpu;
+		long v;
+		/* 8-bit: a, b, cc, dp. Range check 0..0xFF. */
+		const struct { const char *name; int width; } fields8[] = {
+			{ "a", 8 }, { "b", 8 }, { "cc", 8 }, { "dp", 8 }, { NULL, 0 }
+		};
+		const struct { const char *name; int width; } fields16[] = {
+			{ "x", 16 }, { "y", 16 }, { "u", 16 }, { "s", 16 }, { "pc", 16 }, { NULL, 0 }
+		};
+		for (int i = 0; fields8[i].name; ++i) {
+			if (!cJSON_GetObjectItem(params, fields8[i].name)) continue;
+			if (get_int_field(params, fields8[i].name, &v) < 0
+			    || v < 0 || v > 0xFF) {
+				cJSON *env = make_reply_envelope(id);
+				char msg[64];
+				snprintf(msg, sizeof(msg), "invalid value for register '%s' (8-bit)", fields8[i].name);
+				cJSON_AddItemToObject(env, "error", make_error(-32602, msg));
+				return send_json(fd, env);
+			}
+		}
+		for (int i = 0; fields16[i].name; ++i) {
+			if (!cJSON_GetObjectItem(params, fields16[i].name)) continue;
+			if (get_int_field(params, fields16[i].name, &v) < 0
+			    || v < 0 || v > 0xFFFF) {
+				cJSON *env = make_reply_envelope(id);
+				char msg[64];
+				snprintf(msg, sizeof(msg), "invalid value for register '%s' (16-bit)", fields16[i].name);
+				cJSON_AddItemToObject(env, "error", make_error(-32602, msg));
+				return send_json(fd, env);
+			}
+		}
+		/* All validated — apply. Ignore unrecognised fields silently per
+		 * Postel; flag obviously bogus ones above. */
+		if (get_int_field(params, "a",  &v) == 0) MC6809_REG_A(cpu) = (uint8_t)v;
+		if (get_int_field(params, "b",  &v) == 0) MC6809_REG_B(cpu) = (uint8_t)v;
+		if (get_int_field(params, "cc", &v) == 0) cpu->reg_cc = (uint8_t)v;
+		if (get_int_field(params, "dp", &v) == 0) cpu->reg_dp = (uint8_t)v;
+		if (get_int_field(params, "x",  &v) == 0) cpu->reg_x = (uint16_t)v;
+		if (get_int_field(params, "y",  &v) == 0) cpu->reg_y = (uint16_t)v;
+		if (get_int_field(params, "u",  &v) == 0) cpu->reg_u = (uint16_t)v;
+		if (get_int_field(params, "s",  &v) == 0) cpu->reg_s = (uint16_t)v;
+		if (get_int_field(params, "pc", &v) == 0) cpu->reg_pc = (uint16_t)v;
+		/* "d" not accepted on write — it's derived from a/b. */
 		cJSON *env = make_reply_envelope(id);
 		cJSON *result = cJSON_CreateObject();
 		cJSON_AddBoolToObject(result, "ok", 1);
