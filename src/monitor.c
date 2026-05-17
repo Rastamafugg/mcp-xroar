@@ -107,6 +107,7 @@ struct monitor_interface_private {
 };
 
 static void *handle_tcp_sock(void *sptr);
+static int send_json(int fd, cJSON *obj);
 
 /* ----------------------------------------------------------------------- */
 /* Endpoint string parsing                                                 */
@@ -232,11 +233,46 @@ failed:
 	return NULL;
 }
 
+/* M5: shared BP-table teardown helper. Caller must hold run_state_mt. */
+static void monitor_bps_clear_locked(struct monitor_interface_private *mip) {
+	if (!mip->bps) return;
+	for (struct monitor_bp *b = mip->bps_head; b; ) {
+		bp_hbreak_remove(mip->bps, b->addr);
+		struct monitor_bp *next = b->next;
+		free(b);
+		b = next;
+	}
+	mip->bps_head = NULL;
+}
+
+/* M5: best-effort goodbye notification on a still-open connection. Used
+ * during shutdown; failure is silently ignored since we're tearing down. */
+static void send_goodbye_best_effort(int fd) {
+	if (fd < 0) return;
+	cJSON *evt = cJSON_CreateObject();
+	cJSON_AddStringToObject(evt, "jsonrpc", "2.0");
+	cJSON_AddStringToObject(evt, "method", "goodbye");
+	cJSON *p = cJSON_CreateObject();
+	cJSON_AddStringToObject(p, "reason", "shutdown");
+	cJSON_AddItemToObject(evt, "params", p);
+	(void)send_json(fd, evt);
+}
+
 void monitor_interface_free(struct monitor_interface *mi) {
 	struct monitor_interface_private *mip = (struct monitor_interface_private *)mi;
 	if (!mip) return;
-	pthread_cancel(mip->sock_thread);
-	pthread_join(mip->sock_thread, NULL);
+	/* Best-effort goodbye to any currently-connected client before we yank
+	 * the socket. The sock thread may be blocked in read(); writes from
+	 * here are independent and the kernel queues bytes for the peer. */
+	send_goodbye_best_effort(mip->sockfd);
+	/* If we're called from inside the sock thread itself (via the 'quit'
+	 * method → exit() → atexit → coco3_free → here), pthread_cancel +
+	 * pthread_join on self would deadlock. Skip the thread teardown in
+	 * that case; the process is about to exit anyway. */
+	if (!pthread_equal(pthread_self(), mip->sock_thread)) {
+		pthread_cancel(mip->sock_thread);
+		pthread_join(mip->sock_thread, NULL);
+	}
 	if (mip->sockfd >= 0) close(mip->sockfd);
 	if (mip->listenfd >= 0) close(mip->listenfd);
 	if (mip->info) freeaddrinfo(mip->info);
@@ -245,16 +281,8 @@ void monitor_interface_free(struct monitor_interface *mi) {
 	pthread_mutex_lock(&mip->run_state_mt);
 	mip->run_state = monitor_run_state_running;
 	pthread_cond_broadcast(&mip->run_state_cv);
+	monitor_bps_clear_locked(mip);
 	pthread_mutex_unlock(&mip->run_state_mt);
-	/* Tear down BP table. bp_hbreak_remove de-registers from bp_session. */
-	if (mip->bps) {
-		for (struct monitor_bp *b = mip->bps_head; b; ) {
-			bp_hbreak_remove(mip->bps, b->addr);
-			struct monitor_bp *next = b->next;
-			free(b);
-			b = next;
-		}
-	}
 	pthread_mutex_destroy(&mip->run_state_mt);
 	pthread_cond_destroy(&mip->run_state_cv);
 	free(mip->bound_host);
@@ -814,6 +842,92 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 		cJSON_AddBoolToObject(result, "ok", 1);
 		cJSON_AddItemToObject(env, "result", result);
 		return send_json(fd, env);
+	}
+
+	/* ----- M5: lifecycle (reset, attach, detach) --------------------- */
+
+	if (strcmp(m, "attach") == 0) {
+		/* Lightweight ceremony: re-publish the hello-shaped state to the
+		 * caller. Idempotent; allowed running or halted. */
+		cJSON *env = make_reply_envelope(id);
+		cJSON *r = cJSON_CreateObject();
+		cJSON_AddStringToObject(r, "monitor_protocol_version", MONITOR_PROTOCOL_VERSION);
+		cJSON_AddStringToObject(r, "xroar_version", PACKAGE_VERSION);
+		cJSON_AddStringToObject(r, "machine_name", "coco3");
+		cJSON_AddStringToObject(r, "run_state",
+		                        monitor_get_state(mip) == monitor_run_state_halted
+		                            ? "halted" : "running");
+		cJSON_AddItemToObject(env, "result", r);
+		return send_json(fd, env);
+	}
+
+	if (strcmp(m, "detach") == 0) {
+		/* Reply ok, then signal the connection loop to tear down. CPU
+		 * state is preserved across detach per plan §Lifecycle
+		 * "Last client disconnects while halted ... CPU stays halted". */
+		cJSON *env = make_reply_envelope(id);
+		cJSON *r = cJSON_CreateObject();
+		cJSON_AddBoolToObject(r, "ok", 1);
+		cJSON_AddItemToObject(env, "result", r);
+		(void)send_json(fd, env);
+		return -1; /* causes handle_connection to break and close the fd */
+	}
+
+	if (strcmp(m, "quit") == 0) {
+		/* M5: graceful XRoar shutdown. Reply first, then trigger exit()
+		 * which runs the atexit chain → xroar_shutdown → part_free →
+		 * coco3_free → monitor_interface_free → goodbye. */
+		cJSON *env = make_reply_envelope(id);
+		cJSON *r = cJSON_CreateObject();
+		cJSON_AddBoolToObject(r, "ok", 1);
+		cJSON_AddItemToObject(env, "result", r);
+		(void)send_json(fd, env);
+		exit(0); /* unreachable past here */
+	}
+
+	if (strcmp(m, "reset") == 0) {
+		if (monitor_get_state(mip) != monitor_run_state_halted) {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_target_running_error());
+			return send_json(fd, env);
+		}
+		cJSON *kind = cJSON_IsObject(params) ? cJSON_GetObjectItem(params, "kind") : NULL;
+		const char *kind_s = (kind && cJSON_IsString(kind)) ? kind->valuestring : "soft";
+		int hard;
+		if (strcmp(kind_s, "soft") == 0) hard = 0;
+		else if (strcmp(kind_s, "hard") == 0) hard = 1;
+		else {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_error(-32602, "kind must be 'soft' or 'hard'"));
+			return send_json(fd, env);
+		}
+		/* Clear BPs first under the lock so a concurrent BP fire can't
+		 * race with reset. The CPU is halted, so machine->reset is
+		 * safe to invoke from this thread. */
+		pthread_mutex_lock(&mip->run_state_mt);
+		monitor_bps_clear_locked(mip);
+		mip->last_stop = MONITOR_STOP_NONE;
+		pthread_mutex_unlock(&mip->run_state_mt);
+		mip->machine->reset(mip->machine, hard);
+
+		cJSON *env = make_reply_envelope(id);
+		cJSON *result = cJSON_CreateObject();
+		cJSON_AddBoolToObject(result, "ok", 1);
+		cJSON_AddStringToObject(result, "kind", kind_s);
+		cJSON_AddItemToObject(env, "result", result);
+		int rc = send_json(fd, env);
+
+		/* Async reset event per plan §Lifecycle. Single-client only in M5
+		 * — broadcast to subscribed clients arrives with M6
+		 * events.subscribe channel. */
+		cJSON *evt = cJSON_CreateObject();
+		cJSON_AddStringToObject(evt, "jsonrpc", "2.0");
+		cJSON_AddStringToObject(evt, "method", "reset");
+		cJSON *p = cJSON_CreateObject();
+		cJSON_AddStringToObject(p, "kind", kind_s);
+		cJSON_AddItemToObject(evt, "params", p);
+		(void)send_json(fd, evt);
+		return rc;
 	}
 
 	/* ----- M4: breakpoints + step + wait_for_stop --------------------- */

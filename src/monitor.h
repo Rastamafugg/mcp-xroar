@@ -12,7 +12,7 @@
 #define XROAR_MONITOR_H_
 
 #define MONITOR_DEFAULT_ENDPOINT "127.0.0.1:17654"
-#define MONITOR_PROTOCOL_VERSION "0.4.0"
+#define MONITOR_PROTOCOL_VERSION "0.5.0"
 
 struct machine;
 struct bp_session;
