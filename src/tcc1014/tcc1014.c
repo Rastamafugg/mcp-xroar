@@ -663,6 +663,23 @@ static _Bool tcc1014_is_a(struct part *p, const char *name) {
 
 // - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - - -
 
+void tcc1014_get_monitor_view(struct TCC1014 *gimep,
+                              struct tcc1014_monitor_view *out) {
+	struct TCC1014_private *gime = (struct TCC1014_private *)gimep;
+	for (int i = 0; i < 16; i++) {
+		out->registers[i]   = gime->registers[i];
+		out->mmu_bank[i]    = gime->mmu_bank[i];
+		out->palette_reg[i] = gime->palette_reg[i] & 0x3F;
+	}
+	/* gime->TR is 0 for task 0 and 8 for task 1 (see line ~194); collapse to
+	 * a flat 0/1 for clients. */
+	out->task  = (gime->TR == 0) ? 0 : 1;
+	out->coco  = gime->COCO ? 1 : 0;
+	out->mmuen = gime->MMUEN ? 1 : 0;
+	out->mc3   = gime->MC3 ? 1 : 0;
+	out->ty    = gime->TY ? 1 : 0;
+}
+
 void tcc1014_reset(struct TCC1014 *gimep) {
 	struct TCC1014_private *gime = (struct TCC1014_private *)gimep;
 

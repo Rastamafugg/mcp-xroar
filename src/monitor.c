@@ -49,6 +49,8 @@
 #include "mc6809/mc6809.h"
 #include "monitor.h"
 #include "part.h"
+#include "ram.h"
+#include "tcc1014/tcc1014.h"
 #include "xalloc.h"
 
 /* ----------------------------------------------------------------------- */
@@ -56,6 +58,8 @@
 struct monitor_interface_private {
 	struct machine *machine;
 	struct MC6809 *cpu;
+	struct TCC1014 *gime;   /* M3: GIME shadow access (may be NULL on non-coco3) */
+	struct ram *ram;        /* M3: physical-space RAM access (may be NULL) */
 
 	/* Networking */
 	int listenfd;
@@ -133,10 +137,17 @@ struct monitor_interface *monitor_interface_new(const char *endpoint,
 		return NULL;
 	}
 
+	/* GIME and RAM are optional in v1 — only the coco3 wires monitor today,
+	 * and even there gracefully degrade if XRoar's part graph changes. */
+	struct TCC1014 *gime = (struct TCC1014 *)part_component_by_id_is_a(&m->part, "GIME", "TCC1014");
+	struct ram *ram = (struct ram *)part_component_by_id_is_a(&m->part, "RAM", "ram");
+
 	struct monitor_interface_private *mip = xmalloc(sizeof(*mip));
 	*mip = (struct monitor_interface_private){0};
 	mip->machine = m;
 	mip->cpu = cpu;
+	mip->gime = gime;
+	mip->ram = ram;
 	mip->listenfd = -1;
 	mip->sockfd = -1;
 	mip->run_state = halt_on_start ? monitor_run_state_halted
@@ -470,32 +481,66 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 		long addr_l = 0, len_l = 0;
 		if (get_int_field(params, "addr", &addr_l) < 0
 		    || get_int_field(params, "length", &len_l) < 0
-		    || addr_l < 0 || addr_l > 0xFFFF
+		    || addr_l < 0
 		    || len_l < 0 || len_l > MONITOR_RW_MAX_BYTES) {
 			cJSON *env = make_reply_envelope(id);
 			cJSON_AddItemToObject(env, "error", make_error(-32602,
-			        "invalid addr/length (0 <= addr <= 0xFFFF, 0 <= length <= 65536)"));
+			        "invalid addr/length (0 <= length <= 65536)"));
 			return send_json(fd, env);
 		}
 		cJSON *space = cJSON_GetObjectItem(params, "space");
 		const char *space_s = (space && cJSON_IsString(space)) ? space->valuestring : "cpu";
-		if (strcmp(space_s, "cpu") != 0) {
-			cJSON *env = make_reply_envelope(id);
-			cJSON_AddItemToObject(env, "error", make_error(-32602,
-			        "M2 supports space=cpu only (physical arrives in M3)"));
-			return send_json(fd, env);
-		}
 		size_t len = (size_t)len_l;
 		uint8_t *buf = xmalloc(len ? len : 1);
-		uint16_t A = (uint16_t)addr_l;
-		for (size_t i = 0; i < len; ++i) {
-			buf[i] = mip->machine->read_byte(mip->machine, A++, 0);
+
+		if (strcmp(space_s, "cpu") == 0) {
+			if (addr_l > 0xFFFF) {
+				free(buf);
+				cJSON *env = make_reply_envelope(id);
+				cJSON_AddItemToObject(env, "error", make_error(-32602,
+				        "cpu-space addr must be 0..0xFFFF"));
+				return send_json(fd, env);
+			}
+			uint16_t A = (uint16_t)addr_l;
+			for (size_t i = 0; i < len; ++i) {
+				buf[i] = mip->machine->read_byte(mip->machine, A++, 0);
+			}
+		} else if (strcmp(space_s, "physical") == 0) {
+			if (!mip->ram || !mip->ram->d) {
+				free(buf);
+				cJSON *env = make_reply_envelope(id);
+				cJSON_AddItemToObject(env, "error", make_error(-32603, "no RAM attached"));
+				return send_json(fd, env);
+			}
+			size_t bank_size = mip->ram->bank_nelems;
+			size_t total = (size_t)mip->ram->nbanks * bank_size;
+			if ((size_t)addr_l >= total || (size_t)addr_l + len > total) {
+				free(buf);
+				cJSON *env = make_reply_envelope(id);
+				cJSON_AddItemToObject(env, "error", make_error(-32602,
+				        "physical addr out of range"));
+				return send_json(fd, env);
+			}
+			for (size_t i = 0; i < len; ++i) {
+				size_t p = (size_t)addr_l + i;
+				unsigned bank = p / bank_size;
+				size_t off = p % bank_size;
+				uint8_t *bp = (uint8_t *)mip->ram->d[bank];
+				buf[i] = bp ? bp[off] : 0xFF;
+			}
+		} else {
+			free(buf);
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_error(-32602,
+			        "space must be 'cpu' or 'physical'"));
+			return send_json(fd, env);
 		}
+
 		char *hex = to_hex_string(buf, len);
 		free(buf);
 		cJSON *env = make_reply_envelope(id);
 		cJSON *result = cJSON_CreateObject();
-		cJSON_AddStringToObject(result, "space", "cpu");
+		cJSON_AddStringToObject(result, "space", space_s);
 		cJSON_AddNumberToObject(result, "addr", (double)addr_l);
 		cJSON_AddNumberToObject(result, "length", (double)len);
 		cJSON_AddStringToObject(result, "data", hex);
@@ -516,20 +561,13 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 			return send_json(fd, env);
 		}
 		long addr_l = 0;
-		if (get_int_field(params, "addr", &addr_l) < 0
-		    || addr_l < 0 || addr_l > 0xFFFF) {
+		if (get_int_field(params, "addr", &addr_l) < 0 || addr_l < 0) {
 			cJSON *env = make_reply_envelope(id);
 			cJSON_AddItemToObject(env, "error", make_error(-32602, "invalid addr"));
 			return send_json(fd, env);
 		}
 		cJSON *space = cJSON_GetObjectItem(params, "space");
 		const char *space_s = (space && cJSON_IsString(space)) ? space->valuestring : "cpu";
-		if (strcmp(space_s, "cpu") != 0) {
-			cJSON *env = make_reply_envelope(id);
-			cJSON_AddItemToObject(env, "error", make_error(-32602,
-			        "M2 supports space=cpu only (physical arrives in M3)"));
-			return send_json(fd, env);
-		}
 		cJSON *data = cJSON_GetObjectItem(params, "data");
 		if (!data || !cJSON_IsString(data) || !data->valuestring) {
 			cJSON *env = make_reply_envelope(id);
@@ -543,22 +581,63 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 			cJSON_AddItemToObject(env, "error", make_error(-32602, "invalid data hex string"));
 			return send_json(fd, env);
 		}
-		if (nbytes > MONITOR_RW_MAX_BYTES || (addr_l + (long)nbytes) > 0x10000) {
+		if (nbytes > MONITOR_RW_MAX_BYTES) {
 			free(bytes);
 			cJSON *env = make_reply_envelope(id);
 			cJSON_AddItemToObject(env, "error", make_error(-32602,
-			        "data exceeds 64 KB or wraps past 0xFFFF"));
+			        "data exceeds 64 KB"));
 			return send_json(fd, env);
 		}
-		uint16_t A = (uint16_t)addr_l;
-		for (size_t i = 0; i < nbytes; ++i) {
-			mip->machine->write_byte(mip->machine, A++, bytes[i]);
+
+		if (strcmp(space_s, "cpu") == 0) {
+			if (addr_l > 0xFFFF || (addr_l + (long)nbytes) > 0x10000) {
+				free(bytes);
+				cJSON *env = make_reply_envelope(id);
+				cJSON_AddItemToObject(env, "error", make_error(-32602,
+				        "cpu-space write out of range or wraps past 0xFFFF"));
+				return send_json(fd, env);
+			}
+			uint16_t A = (uint16_t)addr_l;
+			for (size_t i = 0; i < nbytes; ++i) {
+				mip->machine->write_byte(mip->machine, A++, bytes[i]);
+			}
+		} else if (strcmp(space_s, "physical") == 0) {
+			if (!mip->ram || !mip->ram->d) {
+				free(bytes);
+				cJSON *env = make_reply_envelope(id);
+				cJSON_AddItemToObject(env, "error", make_error(-32603, "no RAM attached"));
+				return send_json(fd, env);
+			}
+			size_t bank_size = mip->ram->bank_nelems;
+			size_t total = (size_t)mip->ram->nbanks * bank_size;
+			if ((size_t)addr_l >= total || (size_t)addr_l + nbytes > total) {
+				free(bytes);
+				cJSON *env = make_reply_envelope(id);
+				cJSON_AddItemToObject(env, "error", make_error(-32602,
+				        "physical addr out of range"));
+				return send_json(fd, env);
+			}
+			for (size_t i = 0; i < nbytes; ++i) {
+				size_t p = (size_t)addr_l + i;
+				unsigned bank = p / bank_size;
+				size_t off = p % bank_size;
+				uint8_t *bp = (uint8_t *)mip->ram->d[bank];
+				if (bp) bp[off] = bytes[i];
+			}
+		} else {
+			free(bytes);
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_error(-32602,
+			        "space must be 'cpu' or 'physical'"));
+			return send_json(fd, env);
 		}
+
 		free(bytes);
 		cJSON *env = make_reply_envelope(id);
 		cJSON *result = cJSON_CreateObject();
 		cJSON_AddBoolToObject(result, "ok", 1);
 		cJSON_AddNumberToObject(result, "written", (double)nbytes);
+		cJSON_AddStringToObject(result, "space", space_s);
 		cJSON_AddItemToObject(env, "result", result);
 		return send_json(fd, env);
 	}
@@ -641,6 +720,58 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 		cJSON *result = cJSON_CreateObject();
 		cJSON_AddBoolToObject(result, "ok", 1);
 		cJSON_AddItemToObject(env, "result", result);
+		return send_json(fd, env);
+	}
+
+	if (strcmp(m, "read_gime_state") == 0) {
+		if (!mip->gime) {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_error(-32603, "no GIME on this machine"));
+			return send_json(fd, env);
+		}
+		struct tcc1014_monitor_view v;
+		tcc1014_get_monitor_view(mip->gime, &v);
+
+		cJSON *env = make_reply_envelope(id);
+		cJSON *r = cJSON_CreateObject();
+
+		/* Raw register shadow as an object keyed by hex address. Clients can
+		 * iterate or pick specific fields; this avoids ambiguity over
+		 * what offset 0..15 refers to. */
+		cJSON *regs = cJSON_CreateObject();
+		for (int i = 0; i < 16; ++i) {
+			char key[8];
+			snprintf(key, sizeof(key), "FF%02X", 0x90 + i);
+			cJSON_AddNumberToObject(regs, key, v.registers[i]);
+		}
+		cJSON_AddItemToObject(r, "registers", regs);
+
+		/* PARs: both tasks as flat arrays of raw 8-bit values. */
+		cJSON *par0 = cJSON_CreateArray();
+		cJSON *par1 = cJSON_CreateArray();
+		for (int i = 0; i < 8; ++i) {
+			cJSON_AddItemToArray(par0, cJSON_CreateNumber(v.mmu_bank[i]));
+			cJSON_AddItemToArray(par1, cJSON_CreateNumber(v.mmu_bank[8 + i]));
+		}
+		cJSON *pars = cJSON_CreateObject();
+		cJSON_AddItemToObject(pars, "task0", par0);
+		cJSON_AddItemToObject(pars, "task1", par1);
+		cJSON_AddItemToObject(r, "pars", pars);
+
+		/* Palette: raw 6-bit values, $C0 OR explicitly stripped. */
+		cJSON *pal = cJSON_CreateArray();
+		for (int i = 0; i < 16; ++i) {
+			cJSON_AddItemToArray(pal, cJSON_CreateNumber(v.palette_reg[i]));
+		}
+		cJSON_AddItemToObject(r, "palette", pal);
+
+		cJSON_AddNumberToObject(r, "mmu_task", v.task);
+		cJSON_AddBoolToObject(r, "coco", v.coco);
+		cJSON_AddBoolToObject(r, "mmuen", v.mmuen);
+		cJSON_AddBoolToObject(r, "mc3", v.mc3);
+		cJSON_AddBoolToObject(r, "ty", v.ty);
+
+		cJSON_AddItemToObject(env, "result", r);
 		return send_json(fd, env);
 	}
 

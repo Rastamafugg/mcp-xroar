@@ -80,6 +80,25 @@ struct TCC1014 {
 	DELEGATE_T3(void, unsigned, unsigned, uint8cp) render_line;
 };
 
+// Ladybug -monitor: read-only snapshot of GIME shadow state. Returns the
+// values the CPU has *written* into the GIME's write-only registers, not
+// what a CPU read of $FF90-$FFBF would return (which is mostly sentinel /
+// OR'd quirks — see wiki/implementation/lessons-learned.md).
+struct tcc1014_monitor_view {
+	uint8_t registers[16];    // $FF90-$FF9F shadow (raw)
+	uint8_t mmu_bank[16];     // $FFA0-$FFAF MMU bank registers (raw 8-bit)
+	                          //   task 0 = entries 0..7; task 1 = 8..15
+	uint8_t palette_reg[16];  // $FFB0-$FFBF palette (raw 6-bit, no $C0 OR)
+	uint8_t task;             // active MMU task: 0 or 1
+	uint8_t coco;             // $FF90 bit 7
+	uint8_t mmuen;            // $FF90 bit 6
+	uint8_t mc3;              // $FF90 bit 3 — RAM at $FExx constant
+	uint8_t ty;               // $FFDE/$FFDF map type: 0=ROM-mode, 1=RAM-mode
+};
+
+void tcc1014_get_monitor_view(struct TCC1014 *gimep,
+                              struct tcc1014_monitor_view *out);
+
 void tcc1014_reset(struct TCC1014 *gimep);
 void tcc1014_mem_cycle(void *sptr, _Bool RnW, uint16_t A);
 
