@@ -687,7 +687,7 @@ static _Bool coco3_finish(struct part *p) {
 	if (xroar.cfg.debug.monitor) {
 		mcc3->monitor_interface = monitor_interface_new(xroar.cfg.debug.monitor,
 		                                                xroar.cfg.debug.monitor_halt_on_start,
-		                                                m);
+		                                                m, mcc3->bp_session);
 	}
 #endif
 
@@ -908,9 +908,28 @@ static enum machine_run_state coco3_run(struct machine *m, int ncycles) {
 			monitor_run_unlock(mcc3->monitor_interface);
 			return machine_run_state_stopped;
 		}
+		/* M4: step path consumes step_pending instructions and halts once. */
+		if (monitor_run_take_step(mcc3->monitor_interface)) {
+			do {
+				m->single_step(m);
+			} while (monitor_run_take_step(mcc3->monitor_interface));
+			monitor_mark_stopped(mcc3->monitor_interface,
+			                     MONITOR_STOP_REASON_STEP,
+			                     mcc3->CPU->reg_pc);
+			monitor_run_unlock(mcc3->monitor_interface);
+			return machine_run_state_ok;
+		}
+		/* Normal run. Clear stop_signal first so we can detect a BP fire. */
+		mcc3->stop_signal = 0;
 		mcc3->cycles += ncycles;
 		mcc3->CPU->running = 1;
 		mcc3->CPU->run(mcc3->CPU);
+		if (mcc3->stop_signal != 0) {
+			/* SIGTRAP path: BP fired via bp_session trap handler. */
+			monitor_mark_stopped(mcc3->monitor_interface,
+			                     MONITOR_STOP_REASON_BREAKPOINT,
+			                     mcc3->CPU->reg_pc);
+		}
 		monitor_run_unlock(mcc3->monitor_interface);
 		return machine_run_state_ok;
 	}

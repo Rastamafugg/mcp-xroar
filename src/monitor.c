@@ -43,6 +43,7 @@
 #include <ws2tcpip.h>
 #endif
 
+#include "breakpoint.h"
 #include "cJSON.h"
 #include "logging.h"
 #include "machine.h"
@@ -55,11 +56,28 @@
 
 /* ----------------------------------------------------------------------- */
 
+/* M4 — breakpoint table. Singly-linked list, monotonic id. */
+struct monitor_bp {
+	struct monitor_bp *next;
+	unsigned id;
+	uint16_t addr;
+};
+
+/* M4 — last stop reason captured by the emu thread; consumed by
+ * wait_for_stop / get_run_state. */
+enum monitor_stop_reason {
+	MONITOR_STOP_NONE = 0,
+	MONITOR_STOP_PAUSE,
+	MONITOR_STOP_BREAKPOINT,
+	MONITOR_STOP_STEP,
+};
+
 struct monitor_interface_private {
 	struct machine *machine;
 	struct MC6809 *cpu;
-	struct TCC1014 *gime;   /* M3: GIME shadow access (may be NULL on non-coco3) */
-	struct ram *ram;        /* M3: physical-space RAM access (may be NULL) */
+	struct TCC1014 *gime;          /* M3: GIME shadow access (may be NULL) */
+	struct ram *ram;               /* M3: physical-space RAM (may be NULL) */
+	struct bp_session *bps;        /* M4: shared with gdb (may be NULL)    */
 
 	/* Networking */
 	int listenfd;
@@ -71,6 +89,17 @@ struct monitor_interface_private {
 	enum monitor_run_state run_state;
 	pthread_mutex_t run_state_mt;
 	pthread_cond_t run_state_cv;
+
+	/* M4: stop tracking + step-pending count, all guarded by run_state_mt */
+	enum monitor_stop_reason last_stop;
+	uint16_t last_stop_pc;
+	unsigned last_stop_bp_id;
+	int step_pending;
+
+	/* M4: breakpoint table, guarded by run_state_mt while halted (writes
+	 * are halted-only per plan). */
+	struct monitor_bp *bps_head;
+	unsigned next_bp_id;
 
 	/* Bound endpoint, for logging only */
 	char *bound_host;
@@ -121,7 +150,8 @@ static int parse_endpoint(const char *endpoint, char **host_out, char **port_out
 
 struct monitor_interface *monitor_interface_new(const char *endpoint,
                                                 int halt_on_start,
-                                                struct machine *m) {
+                                                struct machine *m,
+                                                struct bp_session *bps) {
 	if (!m) return NULL;
 
 	char *host = NULL, *port = NULL;
@@ -148,6 +178,8 @@ struct monitor_interface *monitor_interface_new(const char *endpoint,
 	mip->cpu = cpu;
 	mip->gime = gime;
 	mip->ram = ram;
+	mip->bps = bps;
+	mip->next_bp_id = 1;
 	mip->listenfd = -1;
 	mip->sockfd = -1;
 	mip->run_state = halt_on_start ? monitor_run_state_halted
@@ -214,6 +246,15 @@ void monitor_interface_free(struct monitor_interface *mi) {
 	mip->run_state = monitor_run_state_running;
 	pthread_cond_broadcast(&mip->run_state_cv);
 	pthread_mutex_unlock(&mip->run_state_mt);
+	/* Tear down BP table. bp_hbreak_remove de-registers from bp_session. */
+	if (mip->bps) {
+		for (struct monitor_bp *b = mip->bps_head; b; ) {
+			bp_hbreak_remove(mip->bps, b->addr);
+			struct monitor_bp *next = b->next;
+			free(b);
+			b = next;
+		}
+	}
 	pthread_mutex_destroy(&mip->run_state_mt);
 	pthread_cond_destroy(&mip->run_state_cv);
 	free(mip->bound_host);
@@ -249,11 +290,51 @@ void monitor_run_unlock(struct monitor_interface *mi) {
 	pthread_mutex_unlock(&mip->run_state_mt);
 }
 
+/* M4: called by coco3_run while monitor_run_lock is held. If a step is
+ * pending, decrements the counter and returns 1, telling the caller to
+ * single-step instead of full-run. */
+int monitor_run_take_step(struct monitor_interface *mi) {
+	struct monitor_interface_private *mip = (struct monitor_interface_private *)mi;
+	if (mip->step_pending > 0) {
+		mip->step_pending--;
+		return 1;
+	}
+	return 0;
+}
+
+/* M4: called by coco3_run with run_state_mt held (via run_lock). Records the
+ * stop reason and PC, transitions to halted, wakes wait_for_stop. */
+void monitor_mark_stopped(struct monitor_interface *mi, int reason, unsigned pc) {
+	struct monitor_interface_private *mip = (struct monitor_interface_private *)mi;
+	mip->run_state = monitor_run_state_halted;
+	mip->last_stop = (enum monitor_stop_reason)reason;
+	mip->last_stop_pc = (uint16_t)pc;
+	mip->last_stop_bp_id = 0;
+	if (reason == MONITOR_STOP_BREAKPOINT) {
+		for (struct monitor_bp *b = mip->bps_head; b; b = b->next) {
+			if (b->addr == (uint16_t)pc) {
+				mip->last_stop_bp_id = b->id;
+				break;
+			}
+		}
+	}
+	pthread_cond_broadcast(&mip->run_state_cv);
+}
+
 /* Called from the socket thread to flip the gate. */
 static void monitor_set_state(struct monitor_interface_private *mip,
                               enum monitor_run_state st) {
 	pthread_mutex_lock(&mip->run_state_mt);
 	mip->run_state = st;
+	if (st == monitor_run_state_running) {
+		/* On run, clear last-stop so wait_for_stop only returns *next* events. */
+		mip->last_stop = MONITOR_STOP_NONE;
+	} else if (st == monitor_run_state_halted) {
+		/* External pause command. */
+		mip->last_stop = MONITOR_STOP_PAUSE;
+		mip->last_stop_pc = mip->cpu ? mip->cpu->reg_pc : 0;
+		mip->last_stop_bp_id = 0;
+	}
 	pthread_cond_broadcast(&mip->run_state_cv);
 	pthread_mutex_unlock(&mip->run_state_mt);
 }
@@ -441,11 +522,23 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 	const char *m = method->valuestring;
 
 	if (strcmp(m, "get_run_state") == 0) {
+		pthread_mutex_lock(&mip->run_state_mt);
+		_Bool halted = mip->run_state == monitor_run_state_halted;
+		enum monitor_stop_reason r = mip->last_stop;
+		uint16_t pc = mip->last_stop_pc;
+		unsigned bpid = mip->last_stop_bp_id;
+		pthread_mutex_unlock(&mip->run_state_mt);
 		cJSON *env = make_reply_envelope(id);
 		cJSON *result = cJSON_CreateObject();
-		cJSON_AddStringToObject(result, "state",
-		                        monitor_get_state(mip) == monitor_run_state_halted
-		                            ? "halted" : "running");
+		cJSON_AddStringToObject(result, "state", halted ? "halted" : "running");
+		if (halted && r != MONITOR_STOP_NONE) {
+			const char *rn = "pause";
+			if (r == MONITOR_STOP_BREAKPOINT) rn = "breakpoint";
+			else if (r == MONITOR_STOP_STEP) rn = "step";
+			cJSON_AddStringToObject(result, "last_stop_reason", rn);
+			cJSON_AddNumberToObject(result, "last_stop_pc", pc);
+			if (bpid) cJSON_AddNumberToObject(result, "last_stop_bp_id", bpid);
+		}
 		cJSON_AddItemToObject(env, "result", result);
 		return send_json(fd, env);
 	}
@@ -719,6 +812,192 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 		cJSON *env = make_reply_envelope(id);
 		cJSON *result = cJSON_CreateObject();
 		cJSON_AddBoolToObject(result, "ok", 1);
+		cJSON_AddItemToObject(env, "result", result);
+		return send_json(fd, env);
+	}
+
+	/* ----- M4: breakpoints + step + wait_for_stop --------------------- */
+
+	if (strcmp(m, "set_breakpoint") == 0) {
+		if (!mip->bps) {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_error(-32603, "no bp_session"));
+			return send_json(fd, env);
+		}
+		if (monitor_get_state(mip) != monitor_run_state_halted) {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_target_running_error());
+			return send_json(fd, env);
+		}
+		if (!cJSON_IsObject(params)) {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_error(-32602, "missing params"));
+			return send_json(fd, env);
+		}
+		long addr_l = 0;
+		if (get_int_field(params, "addr", &addr_l) < 0 || addr_l < 0 || addr_l > 0xFFFF) {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_error(-32602, "invalid addr"));
+			return send_json(fd, env);
+		}
+		cJSON *kind = cJSON_GetObjectItem(params, "kind");
+		const char *kind_s = (kind && cJSON_IsString(kind)) ? kind->valuestring : "exec";
+		if (strcmp(kind_s, "exec") != 0) {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_error(-32602,
+			        "M4 supports kind='exec' only (watchpoints in M6)"));
+			return send_json(fd, env);
+		}
+		pthread_mutex_lock(&mip->run_state_mt);
+		struct monitor_bp *b = xmalloc(sizeof(*b));
+		b->id = mip->next_bp_id++;
+		b->addr = (uint16_t)addr_l;
+		b->next = mip->bps_head;
+		mip->bps_head = b;
+		bp_hbreak_add(mip->bps, b->addr);
+		unsigned new_id = b->id;
+		pthread_mutex_unlock(&mip->run_state_mt);
+		cJSON *env = make_reply_envelope(id);
+		cJSON *result = cJSON_CreateObject();
+		cJSON_AddNumberToObject(result, "id", (double)new_id);
+		cJSON_AddNumberToObject(result, "addr", (double)addr_l);
+		cJSON_AddStringToObject(result, "kind", "exec");
+		cJSON_AddItemToObject(env, "result", result);
+		return send_json(fd, env);
+	}
+
+	if (strcmp(m, "clear_breakpoint") == 0) {
+		if (monitor_get_state(mip) != monitor_run_state_halted) {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_target_running_error());
+			return send_json(fd, env);
+		}
+		if (!cJSON_IsObject(params)) {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_error(-32602, "missing params"));
+			return send_json(fd, env);
+		}
+		long want_id = 0;
+		if (get_int_field(params, "id", &want_id) < 0 || want_id < 1) {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_error(-32602, "invalid id"));
+			return send_json(fd, env);
+		}
+		pthread_mutex_lock(&mip->run_state_mt);
+		struct monitor_bp **pp = &mip->bps_head;
+		struct monitor_bp *found = NULL;
+		while (*pp) {
+			if ((*pp)->id == (unsigned)want_id) {
+				found = *pp;
+				*pp = found->next;
+				break;
+			}
+			pp = &(*pp)->next;
+		}
+		if (found && mip->bps) bp_hbreak_remove(mip->bps, found->addr);
+		pthread_mutex_unlock(&mip->run_state_mt);
+		if (!found) {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_error(-32602, "id not found"));
+			return send_json(fd, env);
+		}
+		uint16_t addr = found->addr;
+		free(found);
+		cJSON *env = make_reply_envelope(id);
+		cJSON *result = cJSON_CreateObject();
+		cJSON_AddBoolToObject(result, "ok", 1);
+		cJSON_AddNumberToObject(result, "addr", (double)addr);
+		cJSON_AddItemToObject(env, "result", result);
+		return send_json(fd, env);
+	}
+
+	if (strcmp(m, "list_breakpoints") == 0) {
+		pthread_mutex_lock(&mip->run_state_mt);
+		cJSON *arr = cJSON_CreateArray();
+		for (struct monitor_bp *b = mip->bps_head; b; b = b->next) {
+			cJSON *o = cJSON_CreateObject();
+			cJSON_AddNumberToObject(o, "id", (double)b->id);
+			cJSON_AddNumberToObject(o, "addr", (double)b->addr);
+			cJSON_AddStringToObject(o, "kind", "exec");
+			cJSON_AddItemToArray(arr, o);
+		}
+		pthread_mutex_unlock(&mip->run_state_mt);
+		cJSON *env = make_reply_envelope(id);
+		cJSON *result = cJSON_CreateObject();
+		cJSON_AddItemToObject(result, "breakpoints", arr);
+		cJSON_AddItemToObject(env, "result", result);
+		return send_json(fd, env);
+	}
+
+	if (strcmp(m, "step_instruction") == 0) {
+		if (monitor_get_state(mip) != monitor_run_state_halted) {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_target_running_error());
+			return send_json(fd, env);
+		}
+		long n_l = 1;
+		if (cJSON_IsObject(params)) {
+			if (cJSON_GetObjectItem(params, "n")
+			    && (get_int_field(params, "n", &n_l) < 0 || n_l < 1 || n_l > 1000000)) {
+				cJSON *env = make_reply_envelope(id);
+				cJSON_AddItemToObject(env, "error", make_error(-32602,
+				        "n must be 1..1000000"));
+				return send_json(fd, env);
+			}
+		}
+		pthread_mutex_lock(&mip->run_state_mt);
+		mip->step_pending = (int)n_l;
+		mip->run_state = monitor_run_state_running;
+		mip->last_stop = MONITOR_STOP_NONE;
+		pthread_cond_broadcast(&mip->run_state_cv);
+		pthread_mutex_unlock(&mip->run_state_mt);
+		cJSON *env = make_reply_envelope(id);
+		cJSON *result = cJSON_CreateObject();
+		cJSON_AddBoolToObject(result, "ok", 1);
+		cJSON_AddNumberToObject(result, "n", (double)n_l);
+		cJSON_AddItemToObject(env, "result", result);
+		return send_json(fd, env);
+	}
+
+	if (strcmp(m, "wait_for_stop") == 0) {
+		long timeout_ms = 5000;
+		if (cJSON_IsObject(params) && cJSON_GetObjectItem(params, "timeout_ms")) {
+			if (get_int_field(params, "timeout_ms", &timeout_ms) < 0 || timeout_ms < 0) {
+				cJSON *env = make_reply_envelope(id);
+				cJSON_AddItemToObject(env, "error", make_error(-32602, "invalid timeout_ms"));
+				return send_json(fd, env);
+			}
+		}
+		pthread_mutex_lock(&mip->run_state_mt);
+		int timed_out = 0;
+		if (mip->last_stop == MONITOR_STOP_NONE) {
+			struct timeval tv;
+			gettimeofday(&tv, NULL);
+			tv.tv_usec += (timeout_ms % 1000) * 1000;
+			tv.tv_sec  += timeout_ms / 1000 + tv.tv_usec / 1000000;
+			tv.tv_usec %= 1000000;
+			struct timespec ts = { tv.tv_sec, tv.tv_usec * 1000 };
+			while (mip->last_stop == MONITOR_STOP_NONE) {
+				int rc = pthread_cond_timedwait(&mip->run_state_cv, &mip->run_state_mt, &ts);
+				if (rc == ETIMEDOUT) { timed_out = 1; break; }
+			}
+		}
+		enum monitor_stop_reason r = mip->last_stop;
+		uint16_t pc = mip->last_stop_pc;
+		unsigned bpid = mip->last_stop_bp_id;
+		pthread_mutex_unlock(&mip->run_state_mt);
+		cJSON *env = make_reply_envelope(id);
+		cJSON *result = cJSON_CreateObject();
+		if (timed_out || r == MONITOR_STOP_NONE) {
+			cJSON_AddStringToObject(result, "reason", "timeout");
+		} else {
+			const char *rn = "pause";
+			if (r == MONITOR_STOP_BREAKPOINT) rn = "breakpoint";
+			else if (r == MONITOR_STOP_STEP) rn = "step";
+			cJSON_AddStringToObject(result, "reason", rn);
+			cJSON_AddNumberToObject(result, "pc", pc);
+			if (bpid) cJSON_AddNumberToObject(result, "bp_id", bpid);
+		}
 		cJSON_AddItemToObject(env, "result", result);
 		return send_json(fd, env);
 	}
