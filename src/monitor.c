@@ -43,6 +43,7 @@
 #include <ws2tcpip.h>
 #endif
 
+#include "auto_kbd.h"
 #include "breakpoint.h"
 #include "cJSON.h"
 #include "logging.h"
@@ -53,6 +54,7 @@
 #include "ram.h"
 #include "tcc1014/tcc1014.h"
 #include "xalloc.h"
+#include "xroar.h"
 
 /* ----------------------------------------------------------------------- */
 
@@ -61,6 +63,39 @@ struct monitor_bp {
 	struct monitor_bp *next;
 	unsigned id;
 	uint16_t addr;
+};
+
+/* M6a — watchpoint table. WPs share the bp_session trap with BPs; on fire
+ * they currently surface as reason="breakpoint" with bp_id=0 in
+ * wait_for_stop (no PC-based distinction since WP fires on access addr,
+ * not PC). list_watchpoints lets clients enumerate. */
+struct monitor_wp {
+	struct monitor_wp *next;
+	unsigned id;
+	uint16_t addr_lo, addr_hi;
+	unsigned type;  /* BP_WP_WRITE / BP_WP_READ / BP_WP_ACCESS */
+};
+
+/* M6a — event kinds. Bitmask so a single events.subscribe call sets/clears
+ * multiple kinds atomically. */
+enum monitor_event_kind {
+	MONITOR_EV_VBORD       = 1u << 0,
+	MONITOR_EV_BP          = 1u << 1,
+	MONITOR_EV_RESET       = 1u << 2,
+	MONITOR_EV_STATE_LOADED= 1u << 3,
+	MONITOR_EV_MACHINE_CH  = 1u << 4,
+};
+
+/* M6a — per-client connection state. Lives on the heap; owned by its
+ * worker thread; linked into mip->clients_head under mip->clients_mt. */
+struct monitor_client {
+	struct monitor_client *next, *prev;
+	struct monitor_interface_private *mip;
+	pthread_t tid;
+	int fd;
+	pthread_mutex_t write_mt;   /* serializes bytes on this fd */
+	unsigned sub_mask;          /* events.subscribe filter (enum monitor_event_kind) */
+	unsigned dropped_events;    /* trylock failures, diagnostic */
 };
 
 /* M4 — last stop reason captured by the emu thread; consumed by
@@ -83,7 +118,20 @@ struct monitor_interface_private {
 	int listenfd;
 	struct addrinfo *info;
 	pthread_t sock_thread;
-	int sockfd;
+
+	/* M6a: per-client registry */
+	struct monitor_client *clients_head;
+	pthread_mutex_t clients_mt;
+	pthread_cond_t clients_done_cv;
+	int shutting_down;
+
+	/* M6a: chained delegate state for vbord (TCC1014 signal_fs). Single
+	 * instance: we assume at most one monitor_interface per XRoar process. */
+	struct {
+		void (*prev_func)(void *, _Bool);
+		void *prev_sptr;
+		_Bool installed;
+	} fs_chain;
 
 	/* Run-state gate */
 	enum monitor_run_state run_state;
@@ -100,6 +148,9 @@ struct monitor_interface_private {
 	 * are halted-only per plan). */
 	struct monitor_bp *bps_head;
 	unsigned next_bp_id;
+	/* M6a: watchpoint table (same locking discipline). */
+	struct monitor_wp *wps_head;
+	unsigned next_wp_id;
 
 	/* Bound endpoint, for logging only */
 	char *bound_host;
@@ -107,7 +158,11 @@ struct monitor_interface_private {
 };
 
 static void *handle_tcp_sock(void *sptr);
-static int send_json(int fd, cJSON *obj);
+/* If write_mt is non-NULL, serializes the JSON object + newline as one atomic
+ * write under the lock; ensures emu-thread events and client replies don't
+ * interleave bytes on the same fd. Pass NULL for unsynchronized writes used
+ * during shutdown when the per-client mutex is being torn down. */
+static int send_json(int fd, pthread_mutex_t *write_mt, cJSON *obj);
 
 /* ----------------------------------------------------------------------- */
 /* Endpoint string parsing                                                 */
@@ -181,8 +236,8 @@ struct monitor_interface *monitor_interface_new(const char *endpoint,
 	mip->ram = ram;
 	mip->bps = bps;
 	mip->next_bp_id = 1;
+	mip->next_wp_id = 1;
 	mip->listenfd = -1;
-	mip->sockfd = -1;
 	mip->run_state = halt_on_start ? monitor_run_state_halted
 	                               : monitor_run_state_running;
 	mip->bound_host = host;
@@ -210,13 +265,29 @@ struct monitor_interface *monitor_interface_new(const char *endpoint,
 		LOG_MOD_WARN("monitor", "bind %s:%s failed\n", host, port);
 		goto failed;
 	}
-	if (listen(mip->listenfd, 1) < 0) {
+	if (listen(mip->listenfd, 8) < 0) {
 		LOG_MOD_WARN("monitor", "listen() failed\n");
 		goto failed;
 	}
 
 	pthread_mutex_init(&mip->run_state_mt, NULL);
 	pthread_cond_init(&mip->run_state_cv, NULL);
+	pthread_mutex_init(&mip->clients_mt, NULL);
+	pthread_cond_init(&mip->clients_done_cv, NULL);
+
+	/* Chain TCC1014 signal_fs to receive vbord (rising-edge) ticks for the
+	 * monitor's event channel. Saves the existing delegate (coco3's gime_fs)
+	 * and re-installs it after pushing our event. Single-instance assumption:
+	 * we expect at most one monitor_interface per XRoar process. */
+	if (gime) {
+		mip->fs_chain.prev_func = gime->signal_fs.func;
+		mip->fs_chain.prev_sptr = gime->signal_fs.sptr;
+		mip->fs_chain.installed = 1;
+		extern void monitor_fs_chain_handler(void *sptr, _Bool level);
+		gime->signal_fs.func = monitor_fs_chain_handler;
+		gime->signal_fs.sptr = mip;
+	}
+
 	pthread_create(&mip->sock_thread, NULL, handle_tcp_sock, mip);
 
 	LOG_MOD_DEBUG(1, "monitor", "listening on %s:%s (%s on start)\n",
@@ -233,7 +304,69 @@ failed:
 	return NULL;
 }
 
-/* M5: shared BP-table teardown helper. Caller must hold run_state_mt. */
+/* M6a: broadcast a JSON-RPC notification to all subscribed clients.
+ *
+ *   - Renders the event once with cJSON_PrintUnformatted.
+ *   - Walks the clients list under clients_mt.
+ *   - For each client whose sub_mask matches `kind`, *tries* to lock
+ *     write_mt non-blocking. If held (the client is mid-reply send), the
+ *     event is dropped and dropped_events incremented — vbord at 60 Hz
+ *     can't be allowed to stall the emu thread on a slow consumer.
+ *   - Always frees the rendered string.
+ *
+ * `evt_owned` is consumed (deleted) by this function.
+ */
+static void send_event_to_subscribers(struct monitor_interface_private *mip,
+                                      unsigned kind, cJSON *evt_owned) {
+	char *s = cJSON_PrintUnformatted(evt_owned);
+	cJSON_Delete(evt_owned);
+	if (!s) return;
+	size_t slen = strlen(s);
+	pthread_mutex_lock(&mip->clients_mt);
+	for (struct monitor_client *c = mip->clients_head; c; c = c->next) {
+		if (!(c->sub_mask & kind)) continue;
+		if (pthread_mutex_trylock(&c->write_mt) != 0) {
+			c->dropped_events++;
+			continue;
+		}
+		ssize_t w1 = write(c->fd, s, slen);
+		ssize_t w2 = write(c->fd, "\n", 1);
+		(void)w1; (void)w2;  /* best-effort; client may have died */
+		pthread_mutex_unlock(&c->write_mt);
+	}
+	pthread_mutex_unlock(&mip->clients_mt);
+	free(s);
+}
+
+/* Build a simple event envelope {jsonrpc:"2.0", method, params:{...}}. The
+ * caller fills params; ownership transfers on send_event_to_subscribers. */
+static cJSON *new_event_envelope(const char *method) {
+	cJSON *e = cJSON_CreateObject();
+	cJSON_AddStringToObject(e, "jsonrpc", "2.0");
+	cJSON_AddStringToObject(e, "method", method);
+	return e;
+}
+
+/* Vbord (FS rising edge) chained delegate. Calls the original (coco3's
+ * gime_fs) first so all existing logic runs, then broadcasts a vbord
+ * event to subscribed clients. Single-instance: assumes one
+ * monitor_interface per process; the file-static reference is fetched
+ * from the delegate sptr we set during interface_new. */
+void monitor_fs_chain_handler(void *sptr, _Bool level) {
+	struct monitor_interface_private *mip = sptr;
+	if (mip->fs_chain.prev_func) {
+		mip->fs_chain.prev_func(mip->fs_chain.prev_sptr, level);
+	}
+	if (level) {  /* rising edge = entering vertical border */
+		cJSON *evt = new_event_envelope("vbord");
+		cJSON *p = cJSON_CreateObject();
+		cJSON_AddItemToObject(evt, "params", p);
+		send_event_to_subscribers(mip, MONITOR_EV_VBORD, evt);
+	}
+}
+
+/* M5: shared BP-table teardown helper. Also drops M6a watchpoints. Caller
+ * must hold run_state_mt. */
 static void monitor_bps_clear_locked(struct monitor_interface_private *mip) {
 	if (!mip->bps) return;
 	for (struct monitor_bp *b = mip->bps_head; b; ) {
@@ -243,11 +376,18 @@ static void monitor_bps_clear_locked(struct monitor_interface_private *mip) {
 		b = next;
 	}
 	mip->bps_head = NULL;
+	for (struct monitor_wp *w = mip->wps_head; w; ) {
+		bp_wp_remove_range(mip->bps, w->type, w->addr_lo, w->addr_hi);
+		struct monitor_wp *next = w->next;
+		free(w);
+		w = next;
+	}
+	mip->wps_head = NULL;
 }
 
 /* M5: best-effort goodbye notification on a still-open connection. Used
  * during shutdown; failure is silently ignored since we're tearing down. */
-static void send_goodbye_best_effort(int fd) {
+static void send_goodbye_best_effort(int fd, pthread_mutex_t *write_mt) {
 	if (fd < 0) return;
 	cJSON *evt = cJSON_CreateObject();
 	cJSON_AddStringToObject(evt, "jsonrpc", "2.0");
@@ -255,39 +395,75 @@ static void send_goodbye_best_effort(int fd) {
 	cJSON *p = cJSON_CreateObject();
 	cJSON_AddStringToObject(p, "reason", "shutdown");
 	cJSON_AddItemToObject(evt, "params", p);
-	(void)send_json(fd, evt);
+	(void)send_json(fd, write_mt,evt);
 }
 
 void monitor_interface_free(struct monitor_interface *mi) {
 	struct monitor_interface_private *mip = (struct monitor_interface_private *)mi;
 	if (!mip) return;
-	/* Best-effort goodbye to any currently-connected client before we yank
-	 * the socket. The sock thread may be blocked in read(); writes from
-	 * here are independent and the kernel queues bytes for the peer. */
-	send_goodbye_best_effort(mip->sockfd);
-	/* If we're called from inside the sock thread itself (via the 'quit'
-	 * method → exit() → atexit → coco3_free → here), pthread_cancel +
-	 * pthread_join on self would deadlock. Skip the thread teardown in
-	 * that case; the process is about to exit anyway. */
-	if (!pthread_equal(pthread_self(), mip->sock_thread)) {
+
+	/* M6a multi-client shutdown:
+	 * 1. Set shutting_down flag and broadcast goodbye to all connected
+	 *    clients while their write_mt is still valid.
+	 * 2. shutdown(SHUT_RDWR) each client fd to break any blocked read_line.
+	 * 3. pthread_cancel + join all worker threads EXCEPT self (the quit
+	 *    method path: exit→atexit→here is invoked from inside a worker;
+	 *    that thread will return naturally after this function returns).
+	 * 4. Cancel + join the accept thread (also except self).
+	 */
+	pthread_t self = pthread_self();
+	pthread_mutex_lock(&mip->clients_mt);
+	mip->shutting_down = 1;
+	struct monitor_client *c, *cn;
+	for (c = mip->clients_head; c; c = c->next) {
+		send_goodbye_best_effort(c->fd, &c->write_mt);
+		if (c->fd >= 0) shutdown(c->fd, SHUT_RDWR);
+	}
+	pthread_mutex_unlock(&mip->clients_mt);
+
+	/* Take down workers (skip self). */
+	pthread_mutex_lock(&mip->clients_mt);
+	for (c = mip->clients_head; c; c = c->next) {
+		if (!pthread_equal(self, c->tid)) {
+			pthread_cancel(c->tid);
+		}
+	}
+	pthread_mutex_unlock(&mip->clients_mt);
+	/* Detached workers will free themselves; we don't join here. The
+	 * shutdown(SHUT_RDWR) + cancel ensures they reach unregister quickly. */
+
+	/* Accept thread teardown — skip if called from inside it (it isn't, in
+	 * any current path, since we moved away from inline handle_connection,
+	 * but the guard is cheap). */
+	if (!pthread_equal(self, mip->sock_thread)) {
 		pthread_cancel(mip->sock_thread);
 		pthread_join(mip->sock_thread, NULL);
 	}
-	if (mip->sockfd >= 0) close(mip->sockfd);
+
 	if (mip->listenfd >= 0) close(mip->listenfd);
 	if (mip->info) freeaddrinfo(mip->info);
-	/* If we shut down while halted, release any waiter so the emu thread
-	 * can return cleanly (the machine is being torn down anyway). */
+
+	/* Wake any emu thread waiter so machine teardown can proceed. */
 	pthread_mutex_lock(&mip->run_state_mt);
 	mip->run_state = monitor_run_state_running;
 	pthread_cond_broadcast(&mip->run_state_cv);
 	monitor_bps_clear_locked(mip);
 	pthread_mutex_unlock(&mip->run_state_mt);
+
+	/* Restore the chained signal_fs delegate if we replaced it. */
+	if (mip->fs_chain.installed && mip->gime) {
+		mip->gime->signal_fs.func = mip->fs_chain.prev_func;
+		mip->gime->signal_fs.sptr = mip->fs_chain.prev_sptr;
+	}
+
 	pthread_mutex_destroy(&mip->run_state_mt);
 	pthread_cond_destroy(&mip->run_state_cv);
+	pthread_mutex_destroy(&mip->clients_mt);
+	pthread_cond_destroy(&mip->clients_done_cv);
 	free(mip->bound_host);
 	free(mip->bound_port);
 	free(mip);
+	(void)cn;
 }
 
 /* ----------------------------------------------------------------------- */
@@ -331,22 +507,38 @@ int monitor_run_take_step(struct monitor_interface *mi) {
 }
 
 /* M4: called by coco3_run with run_state_mt held (via run_lock). Records the
- * stop reason and PC, transitions to halted, wakes wait_for_stop. */
+ * stop reason and PC, transitions to halted, wakes wait_for_stop.
+ * M6a: also broadcasts a 'bp' event to subscribers when a breakpoint fires. */
 void monitor_mark_stopped(struct monitor_interface *mi, int reason, unsigned pc) {
 	struct monitor_interface_private *mip = (struct monitor_interface_private *)mi;
 	mip->run_state = monitor_run_state_halted;
 	mip->last_stop = (enum monitor_stop_reason)reason;
 	mip->last_stop_pc = (uint16_t)pc;
 	mip->last_stop_bp_id = 0;
+	unsigned bpid = 0;
 	if (reason == MONITOR_STOP_BREAKPOINT) {
 		for (struct monitor_bp *b = mip->bps_head; b; b = b->next) {
 			if (b->addr == (uint16_t)pc) {
 				mip->last_stop_bp_id = b->id;
+				bpid = b->id;
 				break;
 			}
 		}
 	}
 	pthread_cond_broadcast(&mip->run_state_cv);
+
+	/* Broadcast bp event AFTER waking wait_for_stop so a client that uses
+	 * both consumers gets the event regardless of which one it reads first.
+	 * Note: we hold run_state_mt here. send_event_to_subscribers takes a
+	 * different mutex (clients_mt) so no inversion risk. */
+	if (reason == MONITOR_STOP_BREAKPOINT) {
+		cJSON *evt = new_event_envelope("bp");
+		cJSON *p = cJSON_CreateObject();
+		cJSON_AddNumberToObject(p, "pc", pc);
+		if (bpid) cJSON_AddNumberToObject(p, "bp_id", bpid);
+		cJSON_AddItemToObject(evt, "params", p);
+		send_event_to_subscribers(mip, MONITOR_EV_BP, evt);
+	}
 }
 
 /* Called from the socket thread to flip the gate. */
@@ -379,14 +571,16 @@ static enum monitor_run_state monitor_get_state(struct monitor_interface_private
 /* ----------------------------------------------------------------------- */
 
 /* Send a single line-terminated JSON object. Frees the cJSON object. */
-static int send_json(int fd, cJSON *obj) {
+static int send_json(int fd, pthread_mutex_t *write_mt, cJSON *obj) {
 	char *s = cJSON_PrintUnformatted(obj);
 	cJSON_Delete(obj);
 	if (!s) return -1;
 	size_t len = strlen(s);
 	int rc = 0;
+	if (write_mt) pthread_mutex_lock(write_mt);
 	if (write(fd, s, len) != (ssize_t)len) rc = -1;
 	else if (write(fd, "\n", 1) != 1) rc = -1;
+	if (write_mt) pthread_mutex_unlock(write_mt);
 	free(s);
 	return rc;
 }
@@ -517,7 +711,10 @@ static int get_int_field(cJSON *obj, const char *name, long *out) {
 /* Per-connection handler                                                  */
 /* ----------------------------------------------------------------------- */
 
-static void send_hello(int fd, struct monitor_interface_private *mip) {
+static void send_hello(struct monitor_client *cl) {
+	struct monitor_interface_private *mip = cl->mip;
+	int fd = cl->fd;
+	pthread_mutex_t *write_mt = &cl->write_mt;
 	cJSON *root = cJSON_CreateObject();
 	cJSON_AddStringToObject(root, "jsonrpc", "2.0");
 	cJSON_AddStringToObject(root, "method", "hello");
@@ -529,13 +726,15 @@ static void send_hello(int fd, struct monitor_interface_private *mip) {
 	                        monitor_get_state(mip) == monitor_run_state_halted
 	                            ? "halted" : "running");
 	cJSON_AddItemToObject(root, "params", params);
-	(void)send_json(fd, root);
+	(void)send_json(fd, write_mt, root);
 }
 
 /* Dispatch a single request object. Returns 0 on normal handling, -1 if the
  * connection should be torn down. */
-static int dispatch_request(int fd, struct monitor_interface_private *mip,
-                            cJSON *req) {
+static int dispatch_request(struct monitor_client *cl, cJSON *req) {
+	int fd = cl->fd;
+	pthread_mutex_t *write_mt = &cl->write_mt;
+	struct monitor_interface_private *mip = cl->mip;
 	cJSON *id = cJSON_GetObjectItem(req, "id");
 	cJSON *jsonrpc = cJSON_GetObjectItem(req, "jsonrpc");
 	cJSON *method = cJSON_GetObjectItem(req, "method");
@@ -544,7 +743,7 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 	    || !cJSON_IsString(method)) {
 		cJSON *env = make_reply_envelope(id);
 		cJSON_AddItemToObject(env, "error", make_error(-32600, "invalid request"));
-		return send_json(fd, env);
+		return send_json(fd, write_mt,env);
 	}
 
 	const char *m = method->valuestring;
@@ -568,7 +767,7 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 			if (bpid) cJSON_AddNumberToObject(result, "last_stop_bp_id", bpid);
 		}
 		cJSON_AddItemToObject(env, "result", result);
-		return send_json(fd, env);
+		return send_json(fd, write_mt,env);
 	}
 
 	if (strcmp(m, "run") == 0) {
@@ -577,7 +776,7 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 		cJSON *result = cJSON_CreateObject();
 		cJSON_AddBoolToObject(result, "ok", 1);
 		cJSON_AddItemToObject(env, "result", result);
-		return send_json(fd, env);
+		return send_json(fd, write_mt,env);
 	}
 
 	if (strcmp(m, "pause") == 0) {
@@ -586,7 +785,7 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 		cJSON *result = cJSON_CreateObject();
 		cJSON_AddBoolToObject(result, "ok", 1);
 		cJSON_AddItemToObject(env, "result", result);
-		return send_json(fd, env);
+		return send_json(fd, write_mt,env);
 	}
 
 	/* ----- M2: memory + register access ------------------------------- */
@@ -597,7 +796,7 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 		if (!cJSON_IsObject(params)) {
 			cJSON *env = make_reply_envelope(id);
 			cJSON_AddItemToObject(env, "error", make_error(-32602, "missing params"));
-			return send_json(fd, env);
+			return send_json(fd, write_mt,env);
 		}
 		long addr_l = 0, len_l = 0;
 		if (get_int_field(params, "addr", &addr_l) < 0
@@ -607,7 +806,7 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 			cJSON *env = make_reply_envelope(id);
 			cJSON_AddItemToObject(env, "error", make_error(-32602,
 			        "invalid addr/length (0 <= length <= 65536)"));
-			return send_json(fd, env);
+			return send_json(fd, write_mt,env);
 		}
 		cJSON *space = cJSON_GetObjectItem(params, "space");
 		const char *space_s = (space && cJSON_IsString(space)) ? space->valuestring : "cpu";
@@ -620,7 +819,7 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 				cJSON *env = make_reply_envelope(id);
 				cJSON_AddItemToObject(env, "error", make_error(-32602,
 				        "cpu-space addr must be 0..0xFFFF"));
-				return send_json(fd, env);
+				return send_json(fd, write_mt,env);
 			}
 			uint16_t A = (uint16_t)addr_l;
 			for (size_t i = 0; i < len; ++i) {
@@ -631,7 +830,7 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 				free(buf);
 				cJSON *env = make_reply_envelope(id);
 				cJSON_AddItemToObject(env, "error", make_error(-32603, "no RAM attached"));
-				return send_json(fd, env);
+				return send_json(fd, write_mt,env);
 			}
 			size_t bank_size = mip->ram->bank_nelems;
 			size_t total = (size_t)mip->ram->nbanks * bank_size;
@@ -640,7 +839,7 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 				cJSON *env = make_reply_envelope(id);
 				cJSON_AddItemToObject(env, "error", make_error(-32602,
 				        "physical addr out of range"));
-				return send_json(fd, env);
+				return send_json(fd, write_mt,env);
 			}
 			for (size_t i = 0; i < len; ++i) {
 				size_t p = (size_t)addr_l + i;
@@ -654,7 +853,7 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 			cJSON *env = make_reply_envelope(id);
 			cJSON_AddItemToObject(env, "error", make_error(-32602,
 			        "space must be 'cpu' or 'physical'"));
-			return send_json(fd, env);
+			return send_json(fd, write_mt,env);
 		}
 
 		char *hex = to_hex_string(buf, len);
@@ -667,25 +866,25 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 		cJSON_AddStringToObject(result, "data", hex);
 		cJSON_AddItemToObject(env, "result", result);
 		free(hex);
-		return send_json(fd, env);
+		return send_json(fd, write_mt,env);
 	}
 
 	if (strcmp(m, "write_memory") == 0) {
 		if (monitor_get_state(mip) != monitor_run_state_halted) {
 			cJSON *env = make_reply_envelope(id);
 			cJSON_AddItemToObject(env, "error", make_target_running_error());
-			return send_json(fd, env);
+			return send_json(fd, write_mt,env);
 		}
 		if (!cJSON_IsObject(params)) {
 			cJSON *env = make_reply_envelope(id);
 			cJSON_AddItemToObject(env, "error", make_error(-32602, "missing params"));
-			return send_json(fd, env);
+			return send_json(fd, write_mt,env);
 		}
 		long addr_l = 0;
 		if (get_int_field(params, "addr", &addr_l) < 0 || addr_l < 0) {
 			cJSON *env = make_reply_envelope(id);
 			cJSON_AddItemToObject(env, "error", make_error(-32602, "invalid addr"));
-			return send_json(fd, env);
+			return send_json(fd, write_mt,env);
 		}
 		cJSON *space = cJSON_GetObjectItem(params, "space");
 		const char *space_s = (space && cJSON_IsString(space)) ? space->valuestring : "cpu";
@@ -693,21 +892,21 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 		if (!data || !cJSON_IsString(data) || !data->valuestring) {
 			cJSON *env = make_reply_envelope(id);
 			cJSON_AddItemToObject(env, "error", make_error(-32602, "missing data hex string"));
-			return send_json(fd, env);
+			return send_json(fd, write_mt,env);
 		}
 		uint8_t *bytes = NULL;
 		size_t nbytes = 0;
 		if (parse_hex_string(data->valuestring, &bytes, &nbytes) < 0) {
 			cJSON *env = make_reply_envelope(id);
 			cJSON_AddItemToObject(env, "error", make_error(-32602, "invalid data hex string"));
-			return send_json(fd, env);
+			return send_json(fd, write_mt,env);
 		}
 		if (nbytes > MONITOR_RW_MAX_BYTES) {
 			free(bytes);
 			cJSON *env = make_reply_envelope(id);
 			cJSON_AddItemToObject(env, "error", make_error(-32602,
 			        "data exceeds 64 KB"));
-			return send_json(fd, env);
+			return send_json(fd, write_mt,env);
 		}
 
 		if (strcmp(space_s, "cpu") == 0) {
@@ -716,7 +915,7 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 				cJSON *env = make_reply_envelope(id);
 				cJSON_AddItemToObject(env, "error", make_error(-32602,
 				        "cpu-space write out of range or wraps past 0xFFFF"));
-				return send_json(fd, env);
+				return send_json(fd, write_mt,env);
 			}
 			uint16_t A = (uint16_t)addr_l;
 			for (size_t i = 0; i < nbytes; ++i) {
@@ -727,7 +926,7 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 				free(bytes);
 				cJSON *env = make_reply_envelope(id);
 				cJSON_AddItemToObject(env, "error", make_error(-32603, "no RAM attached"));
-				return send_json(fd, env);
+				return send_json(fd, write_mt,env);
 			}
 			size_t bank_size = mip->ram->bank_nelems;
 			size_t total = (size_t)mip->ram->nbanks * bank_size;
@@ -736,7 +935,7 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 				cJSON *env = make_reply_envelope(id);
 				cJSON_AddItemToObject(env, "error", make_error(-32602,
 				        "physical addr out of range"));
-				return send_json(fd, env);
+				return send_json(fd, write_mt,env);
 			}
 			for (size_t i = 0; i < nbytes; ++i) {
 				size_t p = (size_t)addr_l + i;
@@ -750,7 +949,7 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 			cJSON *env = make_reply_envelope(id);
 			cJSON_AddItemToObject(env, "error", make_error(-32602,
 			        "space must be 'cpu' or 'physical'"));
-			return send_json(fd, env);
+			return send_json(fd, write_mt,env);
 		}
 
 		free(bytes);
@@ -760,7 +959,7 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 		cJSON_AddNumberToObject(result, "written", (double)nbytes);
 		cJSON_AddStringToObject(result, "space", space_s);
 		cJSON_AddItemToObject(env, "result", result);
-		return send_json(fd, env);
+		return send_json(fd, write_mt,env);
 	}
 
 	if (strcmp(m, "read_registers") == 0) {
@@ -780,19 +979,19 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 		cJSON_AddNumberToObject(r, "s",  cpu->reg_s);
 		cJSON_AddNumberToObject(r, "pc", cpu->reg_pc);
 		cJSON_AddItemToObject(env, "result", r);
-		return send_json(fd, env);
+		return send_json(fd, write_mt,env);
 	}
 
 	if (strcmp(m, "write_registers") == 0) {
 		if (monitor_get_state(mip) != monitor_run_state_halted) {
 			cJSON *env = make_reply_envelope(id);
 			cJSON_AddItemToObject(env, "error", make_target_running_error());
-			return send_json(fd, env);
+			return send_json(fd, write_mt,env);
 		}
 		if (!cJSON_IsObject(params)) {
 			cJSON *env = make_reply_envelope(id);
 			cJSON_AddItemToObject(env, "error", make_error(-32602, "missing params"));
-			return send_json(fd, env);
+			return send_json(fd, write_mt,env);
 		}
 		struct MC6809 *cpu = mip->cpu;
 		long v;
@@ -811,7 +1010,7 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 				char msg[64];
 				snprintf(msg, sizeof(msg), "invalid value for register '%s' (8-bit)", fields8[i].name);
 				cJSON_AddItemToObject(env, "error", make_error(-32602, msg));
-				return send_json(fd, env);
+				return send_json(fd, write_mt,env);
 			}
 		}
 		for (int i = 0; fields16[i].name; ++i) {
@@ -822,7 +1021,7 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 				char msg[64];
 				snprintf(msg, sizeof(msg), "invalid value for register '%s' (16-bit)", fields16[i].name);
 				cJSON_AddItemToObject(env, "error", make_error(-32602, msg));
-				return send_json(fd, env);
+				return send_json(fd, write_mt,env);
 			}
 		}
 		/* All validated — apply. Ignore unrecognised fields silently per
@@ -841,7 +1040,7 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 		cJSON *result = cJSON_CreateObject();
 		cJSON_AddBoolToObject(result, "ok", 1);
 		cJSON_AddItemToObject(env, "result", result);
-		return send_json(fd, env);
+		return send_json(fd, write_mt,env);
 	}
 
 	/* ----- M5: lifecycle (reset, attach, detach) --------------------- */
@@ -858,7 +1057,7 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 		                        monitor_get_state(mip) == monitor_run_state_halted
 		                            ? "halted" : "running");
 		cJSON_AddItemToObject(env, "result", r);
-		return send_json(fd, env);
+		return send_json(fd, write_mt,env);
 	}
 
 	if (strcmp(m, "detach") == 0) {
@@ -869,7 +1068,7 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 		cJSON *r = cJSON_CreateObject();
 		cJSON_AddBoolToObject(r, "ok", 1);
 		cJSON_AddItemToObject(env, "result", r);
-		(void)send_json(fd, env);
+		(void)send_json(fd, write_mt,env);
 		return -1; /* causes handle_connection to break and close the fd */
 	}
 
@@ -881,7 +1080,7 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 		cJSON *r = cJSON_CreateObject();
 		cJSON_AddBoolToObject(r, "ok", 1);
 		cJSON_AddItemToObject(env, "result", r);
-		(void)send_json(fd, env);
+		(void)send_json(fd, write_mt,env);
 		exit(0); /* unreachable past here */
 	}
 
@@ -889,7 +1088,7 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 		if (monitor_get_state(mip) != monitor_run_state_halted) {
 			cJSON *env = make_reply_envelope(id);
 			cJSON_AddItemToObject(env, "error", make_target_running_error());
-			return send_json(fd, env);
+			return send_json(fd, write_mt,env);
 		}
 		cJSON *kind = cJSON_IsObject(params) ? cJSON_GetObjectItem(params, "kind") : NULL;
 		const char *kind_s = (kind && cJSON_IsString(kind)) ? kind->valuestring : "soft";
@@ -899,7 +1098,7 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 		else {
 			cJSON *env = make_reply_envelope(id);
 			cJSON_AddItemToObject(env, "error", make_error(-32602, "kind must be 'soft' or 'hard'"));
-			return send_json(fd, env);
+			return send_json(fd, write_mt,env);
 		}
 		/* Clear BPs first under the lock so a concurrent BP fire can't
 		 * race with reset. The CPU is halted, so machine->reset is
@@ -915,18 +1114,15 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 		cJSON_AddBoolToObject(result, "ok", 1);
 		cJSON_AddStringToObject(result, "kind", kind_s);
 		cJSON_AddItemToObject(env, "result", result);
-		int rc = send_json(fd, env);
+		int rc = send_json(fd, write_mt, env);
 
-		/* Async reset event per plan §Lifecycle. Single-client only in M5
-		 * — broadcast to subscribed clients arrives with M6
-		 * events.subscribe channel. */
-		cJSON *evt = cJSON_CreateObject();
-		cJSON_AddStringToObject(evt, "jsonrpc", "2.0");
-		cJSON_AddStringToObject(evt, "method", "reset");
+		/* M6a: broadcast 'reset' event to all subscribed clients (not just
+		 * the requester). */
+		cJSON *evt = new_event_envelope("reset");
 		cJSON *p = cJSON_CreateObject();
 		cJSON_AddStringToObject(p, "kind", kind_s);
 		cJSON_AddItemToObject(evt, "params", p);
-		(void)send_json(fd, evt);
+		send_event_to_subscribers(mip, MONITOR_EV_RESET, evt);
 		return rc;
 	}
 
@@ -936,23 +1132,23 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 		if (!mip->bps) {
 			cJSON *env = make_reply_envelope(id);
 			cJSON_AddItemToObject(env, "error", make_error(-32603, "no bp_session"));
-			return send_json(fd, env);
+			return send_json(fd, write_mt,env);
 		}
 		if (monitor_get_state(mip) != monitor_run_state_halted) {
 			cJSON *env = make_reply_envelope(id);
 			cJSON_AddItemToObject(env, "error", make_target_running_error());
-			return send_json(fd, env);
+			return send_json(fd, write_mt,env);
 		}
 		if (!cJSON_IsObject(params)) {
 			cJSON *env = make_reply_envelope(id);
 			cJSON_AddItemToObject(env, "error", make_error(-32602, "missing params"));
-			return send_json(fd, env);
+			return send_json(fd, write_mt,env);
 		}
 		long addr_l = 0;
 		if (get_int_field(params, "addr", &addr_l) < 0 || addr_l < 0 || addr_l > 0xFFFF) {
 			cJSON *env = make_reply_envelope(id);
 			cJSON_AddItemToObject(env, "error", make_error(-32602, "invalid addr"));
-			return send_json(fd, env);
+			return send_json(fd, write_mt,env);
 		}
 		cJSON *kind = cJSON_GetObjectItem(params, "kind");
 		const char *kind_s = (kind && cJSON_IsString(kind)) ? kind->valuestring : "exec";
@@ -960,7 +1156,7 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 			cJSON *env = make_reply_envelope(id);
 			cJSON_AddItemToObject(env, "error", make_error(-32602,
 			        "M4 supports kind='exec' only (watchpoints in M6)"));
-			return send_json(fd, env);
+			return send_json(fd, write_mt,env);
 		}
 		pthread_mutex_lock(&mip->run_state_mt);
 		struct monitor_bp *b = xmalloc(sizeof(*b));
@@ -977,25 +1173,25 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 		cJSON_AddNumberToObject(result, "addr", (double)addr_l);
 		cJSON_AddStringToObject(result, "kind", "exec");
 		cJSON_AddItemToObject(env, "result", result);
-		return send_json(fd, env);
+		return send_json(fd, write_mt,env);
 	}
 
 	if (strcmp(m, "clear_breakpoint") == 0) {
 		if (monitor_get_state(mip) != monitor_run_state_halted) {
 			cJSON *env = make_reply_envelope(id);
 			cJSON_AddItemToObject(env, "error", make_target_running_error());
-			return send_json(fd, env);
+			return send_json(fd, write_mt,env);
 		}
 		if (!cJSON_IsObject(params)) {
 			cJSON *env = make_reply_envelope(id);
 			cJSON_AddItemToObject(env, "error", make_error(-32602, "missing params"));
-			return send_json(fd, env);
+			return send_json(fd, write_mt,env);
 		}
 		long want_id = 0;
 		if (get_int_field(params, "id", &want_id) < 0 || want_id < 1) {
 			cJSON *env = make_reply_envelope(id);
 			cJSON_AddItemToObject(env, "error", make_error(-32602, "invalid id"));
-			return send_json(fd, env);
+			return send_json(fd, write_mt,env);
 		}
 		pthread_mutex_lock(&mip->run_state_mt);
 		struct monitor_bp **pp = &mip->bps_head;
@@ -1013,7 +1209,7 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 		if (!found) {
 			cJSON *env = make_reply_envelope(id);
 			cJSON_AddItemToObject(env, "error", make_error(-32602, "id not found"));
-			return send_json(fd, env);
+			return send_json(fd, write_mt,env);
 		}
 		uint16_t addr = found->addr;
 		free(found);
@@ -1022,7 +1218,7 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 		cJSON_AddBoolToObject(result, "ok", 1);
 		cJSON_AddNumberToObject(result, "addr", (double)addr);
 		cJSON_AddItemToObject(env, "result", result);
-		return send_json(fd, env);
+		return send_json(fd, write_mt,env);
 	}
 
 	if (strcmp(m, "list_breakpoints") == 0) {
@@ -1040,14 +1236,14 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 		cJSON *result = cJSON_CreateObject();
 		cJSON_AddItemToObject(result, "breakpoints", arr);
 		cJSON_AddItemToObject(env, "result", result);
-		return send_json(fd, env);
+		return send_json(fd, write_mt,env);
 	}
 
 	if (strcmp(m, "step_instruction") == 0) {
 		if (monitor_get_state(mip) != monitor_run_state_halted) {
 			cJSON *env = make_reply_envelope(id);
 			cJSON_AddItemToObject(env, "error", make_target_running_error());
-			return send_json(fd, env);
+			return send_json(fd, write_mt,env);
 		}
 		long n_l = 1;
 		if (cJSON_IsObject(params)) {
@@ -1056,7 +1252,7 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 				cJSON *env = make_reply_envelope(id);
 				cJSON_AddItemToObject(env, "error", make_error(-32602,
 				        "n must be 1..1000000"));
-				return send_json(fd, env);
+				return send_json(fd, write_mt,env);
 			}
 		}
 		pthread_mutex_lock(&mip->run_state_mt);
@@ -1070,7 +1266,7 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 		cJSON_AddBoolToObject(result, "ok", 1);
 		cJSON_AddNumberToObject(result, "n", (double)n_l);
 		cJSON_AddItemToObject(env, "result", result);
-		return send_json(fd, env);
+		return send_json(fd, write_mt,env);
 	}
 
 	if (strcmp(m, "wait_for_stop") == 0) {
@@ -1079,7 +1275,7 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 			if (get_int_field(params, "timeout_ms", &timeout_ms) < 0 || timeout_ms < 0) {
 				cJSON *env = make_reply_envelope(id);
 				cJSON_AddItemToObject(env, "error", make_error(-32602, "invalid timeout_ms"));
-				return send_json(fd, env);
+				return send_json(fd, write_mt,env);
 			}
 		}
 		pthread_mutex_lock(&mip->run_state_mt);
@@ -1113,14 +1309,14 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 			if (bpid) cJSON_AddNumberToObject(result, "bp_id", bpid);
 		}
 		cJSON_AddItemToObject(env, "result", result);
-		return send_json(fd, env);
+		return send_json(fd, write_mt,env);
 	}
 
 	if (strcmp(m, "read_gime_state") == 0) {
 		if (!mip->gime) {
 			cJSON *env = make_reply_envelope(id);
 			cJSON_AddItemToObject(env, "error", make_error(-32603, "no GIME on this machine"));
-			return send_json(fd, env);
+			return send_json(fd, write_mt,env);
 		}
 		struct tcc1014_monitor_view v;
 		tcc1014_get_monitor_view(mip->gime, &v);
@@ -1165,19 +1361,231 @@ static int dispatch_request(int fd, struct monitor_interface_private *mip,
 		cJSON_AddBoolToObject(r, "ty", v.ty);
 
 		cJSON_AddItemToObject(env, "result", r);
-		return send_json(fd, env);
+		return send_json(fd, write_mt,env);
+	}
+
+	/* ----- M6a: events.subscribe, watchpoints, inject_text ----------- */
+
+	if (strcmp(m, "events.subscribe") == 0) {
+		if (!cJSON_IsObject(params)) {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_error(-32602, "missing params"));
+			return send_json(fd, write_mt, env);
+		}
+		cJSON *kinds = cJSON_GetObjectItem(params, "kinds");
+		if (!cJSON_IsArray(kinds)) {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_error(-32602,
+			        "params.kinds must be array of strings"));
+			return send_json(fd, write_mt, env);
+		}
+		unsigned mask = 0;
+		cJSON *it;
+		cJSON_ArrayForEach(it, kinds) {
+			if (!cJSON_IsString(it) || !it->valuestring) {
+				cJSON *env = make_reply_envelope(id);
+				cJSON_AddItemToObject(env, "error", make_error(-32602,
+				        "kinds entry must be string"));
+				return send_json(fd, write_mt, env);
+			}
+			const char *k = it->valuestring;
+			if      (!strcmp(k, "vbord"))         mask |= MONITOR_EV_VBORD;
+			else if (!strcmp(k, "bp"))            mask |= MONITOR_EV_BP;
+			else if (!strcmp(k, "reset"))         mask |= MONITOR_EV_RESET;
+			else if (!strcmp(k, "state_loaded"))  mask |= MONITOR_EV_STATE_LOADED;
+			else if (!strcmp(k, "machine_changed"))mask |= MONITOR_EV_MACHINE_CH;
+			else {
+				cJSON *env = make_reply_envelope(id);
+				char msg[96];
+				snprintf(msg, sizeof(msg), "unknown event kind %.40s", k);
+				cJSON_AddItemToObject(env, "error", make_error(-32602, msg));
+				return send_json(fd, write_mt, env);
+			}
+		}
+		cl->sub_mask = mask;
+		cJSON *env = make_reply_envelope(id);
+		cJSON *result = cJSON_CreateObject();
+		cJSON_AddBoolToObject(result, "ok", 1);
+		cJSON_AddNumberToObject(result, "mask", mask);
+		cJSON_AddNumberToObject(result, "dropped_events", cl->dropped_events);
+		cJSON_AddItemToObject(env, "result", result);
+		return send_json(fd, write_mt, env);
+	}
+
+	if (strcmp(m, "set_watchpoint") == 0) {
+		if (!mip->bps) {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_error(-32603, "no bp_session"));
+			return send_json(fd, write_mt, env);
+		}
+		if (monitor_get_state(mip) != monitor_run_state_halted) {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_target_running_error());
+			return send_json(fd, write_mt, env);
+		}
+		if (!cJSON_IsObject(params)) {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_error(-32602, "missing params"));
+			return send_json(fd, write_mt, env);
+		}
+		long addr_l = 0, len_l = 1;
+		if (get_int_field(params, "addr", &addr_l) < 0
+		    || addr_l < 0 || addr_l > 0xFFFF) {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_error(-32602, "invalid addr"));
+			return send_json(fd, write_mt, env);
+		}
+		if (cJSON_GetObjectItem(params, "length")
+		    && (get_int_field(params, "length", &len_l) < 0
+		        || len_l < 1 || len_l > 0x10000
+		        || (addr_l + len_l) > 0x10000)) {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_error(-32602, "invalid length"));
+			return send_json(fd, write_mt, env);
+		}
+		cJSON *kind = cJSON_GetObjectItem(params, "kind");
+		const char *kind_s = (kind && cJSON_IsString(kind)) ? kind->valuestring : "rw";
+		unsigned type;
+		if      (!strcmp(kind_s, "r"))  type = BP_WP_READ;
+		else if (!strcmp(kind_s, "w"))  type = BP_WP_WRITE;
+		else if (!strcmp(kind_s, "rw")) type = BP_WP_ACCESS;
+		else {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_error(-32602, "kind must be 'r'|'w'|'rw'"));
+			return send_json(fd, write_mt, env);
+		}
+		pthread_mutex_lock(&mip->run_state_mt);
+		struct monitor_wp *w = xmalloc(sizeof(*w));
+		w->id = mip->next_wp_id++;
+		w->addr_lo = (uint16_t)addr_l;
+		w->addr_hi = (uint16_t)(addr_l + len_l - 1);
+		w->type = type;
+		w->next = mip->wps_head;
+		mip->wps_head = w;
+		bp_wp_add_range(mip->bps, type, w->addr_lo, w->addr_hi, mip->bps->trap_handler);
+		unsigned new_id = w->id;
+		pthread_mutex_unlock(&mip->run_state_mt);
+
+		cJSON *env = make_reply_envelope(id);
+		cJSON *result = cJSON_CreateObject();
+		cJSON_AddNumberToObject(result, "id", new_id);
+		cJSON_AddNumberToObject(result, "addr", addr_l);
+		cJSON_AddNumberToObject(result, "length", len_l);
+		cJSON_AddStringToObject(result, "kind", kind_s);
+		cJSON_AddItemToObject(env, "result", result);
+		return send_json(fd, write_mt, env);
+	}
+
+	if (strcmp(m, "clear_watchpoint") == 0) {
+		if (monitor_get_state(mip) != monitor_run_state_halted) {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_target_running_error());
+			return send_json(fd, write_mt, env);
+		}
+		long want_id = 0;
+		if (!cJSON_IsObject(params)
+		    || get_int_field(params, "id", &want_id) < 0 || want_id < 1) {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_error(-32602, "invalid id"));
+			return send_json(fd, write_mt, env);
+		}
+		pthread_mutex_lock(&mip->run_state_mt);
+		struct monitor_wp **pp = &mip->wps_head;
+		struct monitor_wp *found = NULL;
+		while (*pp) {
+			if ((*pp)->id == (unsigned)want_id) {
+				found = *pp; *pp = found->next; break;
+			}
+			pp = &(*pp)->next;
+		}
+		if (found && mip->bps) {
+			bp_wp_remove_range(mip->bps, found->type, found->addr_lo, found->addr_hi);
+		}
+		pthread_mutex_unlock(&mip->run_state_mt);
+		if (!found) {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_error(-32602, "id not found"));
+			return send_json(fd, write_mt, env);
+		}
+		free(found);
+		cJSON *env = make_reply_envelope(id);
+		cJSON *result = cJSON_CreateObject();
+		cJSON_AddBoolToObject(result, "ok", 1);
+		cJSON_AddItemToObject(env, "result", result);
+		return send_json(fd, write_mt, env);
+	}
+
+	if (strcmp(m, "list_watchpoints") == 0) {
+		pthread_mutex_lock(&mip->run_state_mt);
+		cJSON *arr = cJSON_CreateArray();
+		for (struct monitor_wp *w = mip->wps_head; w; w = w->next) {
+			cJSON *o = cJSON_CreateObject();
+			cJSON_AddNumberToObject(o, "id", w->id);
+			cJSON_AddNumberToObject(o, "addr", w->addr_lo);
+			cJSON_AddNumberToObject(o, "length", (w->addr_hi - w->addr_lo) + 1);
+			const char *k = "rw";
+			if (w->type == BP_WP_READ) k = "r";
+			else if (w->type == BP_WP_WRITE) k = "w";
+			cJSON_AddStringToObject(o, "kind", k);
+			cJSON_AddItemToArray(arr, o);
+		}
+		pthread_mutex_unlock(&mip->run_state_mt);
+		cJSON *env = make_reply_envelope(id);
+		cJSON *result = cJSON_CreateObject();
+		cJSON_AddItemToObject(result, "watchpoints", arr);
+		cJSON_AddItemToObject(env, "result", result);
+		return send_json(fd, write_mt, env);
+	}
+
+	if (strcmp(m, "inject_text") == 0) {
+		if (!xroar.auto_kbd) {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_error(-32603,
+			        "no auto_kbd on this machine"));
+			return send_json(fd, write_mt, env);
+		}
+		if (!cJSON_IsObject(params)) {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_error(-32602, "missing params"));
+			return send_json(fd, write_mt, env);
+		}
+		cJSON *text = cJSON_GetObjectItem(params, "text");
+		if (!cJSON_IsString(text) || !text->valuestring) {
+			cJSON *env = make_reply_envelope(id);
+			cJSON_AddItemToObject(env, "error", make_error(-32602,
+			        "params.text must be string"));
+			return send_json(fd, write_mt, env);
+		}
+		size_t len = strlen(text->valuestring);
+		/* ak_parse_type_string honors escape sequences like \\r for carriage
+		 * return (matches the -type CLI option semantics) — convenient for
+		 * scripted boot sequences. ak_type_string_len takes raw bytes. */
+		cJSON *escapes = cJSON_GetObjectItem(params, "parse_escapes");
+		if (escapes && cJSON_IsBool(escapes) && cJSON_IsTrue(escapes)) {
+			ak_parse_type_string(xroar.auto_kbd, text->valuestring);
+		} else {
+			ak_type_string_len(xroar.auto_kbd, text->valuestring, len);
+		}
+		cJSON *env = make_reply_envelope(id);
+		cJSON *result = cJSON_CreateObject();
+		cJSON_AddBoolToObject(result, "ok", 1);
+		cJSON_AddNumberToObject(result, "length", len);
+		cJSON_AddItemToObject(env, "result", result);
+		return send_json(fd, write_mt, env);
 	}
 
 	cJSON *env = make_reply_envelope(id);
 	cJSON_AddItemToObject(env, "error", make_error(-32601, "method not found"));
-	return send_json(fd, env);
+	return send_json(fd, write_mt, env);
 }
 
-static void handle_connection(int fd, struct monitor_interface_private *mip) {
+static void handle_connection(struct monitor_client *cl) {
+	int fd = cl->fd;
+	pthread_mutex_t *write_mt = &cl->write_mt;
 	int flag = 1;
 	setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, (void const *)&flag, sizeof(flag));
 
-	send_hello(fd, mip);
+	send_hello(cl);
 
 	char *line = xmalloc(MONITOR_LINE_MAX);
 	for (;;) {
@@ -1186,7 +1594,7 @@ static void handle_connection(int fd, struct monitor_interface_private *mip) {
 			cJSON *env = make_reply_envelope(NULL);
 			cJSON_AddItemToObject(env, "error",
 			                      make_error(-32700, "line too long"));
-			if (send_json(fd, env) < 0) break;
+			if (send_json(fd, write_mt, env) < 0) break;
 			continue;
 		}
 		if (n < 0) break; /* RL_EOF or RL_IOERR */
@@ -1195,10 +1603,10 @@ static void handle_connection(int fd, struct monitor_interface_private *mip) {
 		if (!req) {
 			cJSON *env = make_reply_envelope(NULL);
 			cJSON_AddItemToObject(env, "error", make_error(-32700, "parse error"));
-			if (send_json(fd, env) < 0) break;
+			if (send_json(fd, write_mt, env) < 0) break;
 			continue;
 		}
-		int rc = dispatch_request(fd, mip, req);
+		int rc = dispatch_request(cl, req);
 		cJSON_Delete(req);
 		if (rc < 0) break;
 	}
@@ -1209,13 +1617,36 @@ static void handle_connection(int fd, struct monitor_interface_private *mip) {
 /* Accept thread                                                           */
 /* ----------------------------------------------------------------------- */
 
+/* Worker thread entry — owns one struct monitor_client for its lifetime,
+ * unregisters and frees on exit. */
+static void *client_worker(void *sptr) {
+	struct monitor_client *cl = sptr;
+	struct monitor_interface_private *mip = cl->mip;
+
+	handle_connection(cl);
+
+	/* Unregister + free. shutdown(SHUT_RDWR) by interface_free during
+	 * shutdown may have already returned, in which case read_line broke. */
+	pthread_mutex_lock(&mip->clients_mt);
+	if (cl->prev) cl->prev->next = cl->next;
+	else mip->clients_head = cl->next;
+	if (cl->next) cl->next->prev = cl->prev;
+	pthread_cond_broadcast(&mip->clients_done_cv);
+	pthread_mutex_unlock(&mip->clients_mt);
+
+	if (cl->fd >= 0) close(cl->fd);
+	pthread_mutex_destroy(&cl->write_mt);
+	free(cl);
+	return NULL;
+}
+
 static void *handle_tcp_sock(void *sptr) {
 	struct monitor_interface_private *mip = sptr;
 
 	for (;;) {
 		socklen_t ai_addrlen = mip->info->ai_addrlen;
+		int new_fd = -1;
 
-		/* Select-with-timeout so pthread_cancel can take us down. */
 		while (1) {
 			fd_set fds;
 			struct timeval tv;
@@ -1226,23 +1657,53 @@ static void *handle_tcp_sock(void *sptr) {
 			pthread_testcancel();
 			int r = select(mip->listenfd + 1, &fds, NULL, NULL, &tv);
 			if (r > 0) {
-				mip->sockfd = accept(mip->listenfd, mip->info->ai_addr, &ai_addrlen);
+				new_fd = accept(mip->listenfd, mip->info->ai_addr, &ai_addrlen);
 				break;
 			}
 		}
 
-		if (mip->sockfd < 0) {
+		if (new_fd < 0) {
 			LOG_MOD_WARN("monitor", "accept() failed\n");
 			continue;
 		}
 
-		LOG_MOD_DEBUG(1, "monitor", "client connected\n");
-		handle_connection(mip->sockfd, mip);
-		close(mip->sockfd);
-		mip->sockfd = -1;
-		LOG_MOD_DEBUG(1, "monitor", "client disconnected (run-state preserved)\n");
-		/* Plan §Lifecycle: last-client-disconnect-while-halted leaves CPU
-		 * halted. We deliberately do NOT auto-resume here. */
+		struct monitor_client *cl = xmalloc(sizeof(*cl));
+		*cl = (struct monitor_client){0};
+		cl->mip = mip;
+		cl->fd = new_fd;
+		pthread_mutex_init(&cl->write_mt, NULL);
+
+		/* Register before spawning so the worker doesn't race with
+		 * shutdown enumeration. */
+		pthread_mutex_lock(&mip->clients_mt);
+		if (mip->shutting_down) {
+			pthread_mutex_unlock(&mip->clients_mt);
+			close(new_fd);
+			pthread_mutex_destroy(&cl->write_mt);
+			free(cl);
+			continue;
+		}
+		cl->next = mip->clients_head;
+		cl->prev = NULL;
+		if (mip->clients_head) mip->clients_head->prev = cl;
+		mip->clients_head = cl;
+		pthread_mutex_unlock(&mip->clients_mt);
+
+		if (pthread_create(&cl->tid, NULL, client_worker, cl) != 0) {
+			LOG_MOD_WARN("monitor", "pthread_create failed\n");
+			pthread_mutex_lock(&mip->clients_mt);
+			if (cl->prev) cl->prev->next = cl->next;
+			else mip->clients_head = cl->next;
+			if (cl->next) cl->next->prev = cl->prev;
+			pthread_mutex_unlock(&mip->clients_mt);
+			close(new_fd);
+			pthread_mutex_destroy(&cl->write_mt);
+			free(cl);
+			continue;
+		}
+		pthread_detach(cl->tid);
+
+		LOG_MOD_DEBUG(1, "monitor", "client connected (worker thread spawned)\n");
 	}
 	return NULL;
 }
