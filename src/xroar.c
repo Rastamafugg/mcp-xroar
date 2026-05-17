@@ -60,6 +60,9 @@
 #include "events.h"
 #include "fs.h"
 #include "gdb.h"
+#ifdef WANT_MONITOR
+#include "monitor.h"
+#endif
 #include "hexs19.h"
 #include "hkbd.h"
 #include "joystick.h"
@@ -3335,6 +3338,8 @@ static struct xconfig_option const xroar_options[] = {
 	{ XC_SET_BOOL("gdb", &xroar.cfg.debug.gdb) },
 	{ XC_SET_STRING("gdb-ip", &xroar.cfg.debug.gdb_ip) },
 	{ XC_SET_STRING("gdb-port", &xroar.cfg.debug.gdb_port) },
+	{ XC_SET_STRING("monitor", &xroar.cfg.debug.monitor) },
+	{ XC_SET_BOOL("monitor-halt-on-start", &xroar.cfg.debug.monitor_halt_on_start) },
 	{ XC_SET_BOOL("trace", &logging.trace_cpu) },
 	{ XC_SET_BOOL("trace-timing", &logging.trace_cpu_timing) },
 #ifdef WANT_TRAPS
@@ -3534,6 +3539,11 @@ static void helptext(void) {
 "  -gdb                  enable GDB target\n"
 "  -gdb-ip ADDRESS       address of interface for GDB target [" GDB_IP_DEFAULT "]\n"
 "  -gdb-port PORT        port for GDB target to listen on [" GDB_PORT_DEFAULT "]\n"
+#endif
+#ifdef WANT_MONITOR
+"  -monitor [HOST:]PORT  enable Ladybug monitor JSON-RPC target [" MONITOR_DEFAULT_ENDPOINT "]\n"
+"  -monitor-halt-on-start\n"
+"                        halt CPU until first monitor client issues 'run'\n"
 #endif
 "  -no-ratelimit         run cpu as fast as possible\n"
 #ifdef TRACE
@@ -3737,6 +3747,10 @@ static void config_print_all(FILE *f, _Bool all) {
 	xroar_cfg_print_bool(f, all, "gdb", xroar.cfg.debug.gdb, 0);
 	xroar_cfg_print_string(f, all, "gdb-ip", xroar.cfg.debug.gdb_ip, GDB_IP_DEFAULT);
 	xroar_cfg_print_string(f, all, "gdb-port", xroar.cfg.debug.gdb_port, GDB_PORT_DEFAULT);
+#ifdef WANT_MONITOR
+	xroar_cfg_print_string(f, all, "monitor", xroar.cfg.debug.monitor, NULL);
+	xroar_cfg_print_bool(f, all, "monitor-halt-on-start", xroar.cfg.debug.monitor_halt_on_start, 0);
+#endif
 	// Not emitting "trace" (startup-only, assumed command-line only)
 	xroar_cfg_print_bool(f, all, "ratelimit", private_cfg.debug.ratelimit, 1);
 	xroar_cfg_print_bool(f, all, "trace-timing", logging.trace_cpu_timing, 0);

@@ -40,6 +40,9 @@
 #include "crc32.h"
 #include "crclist.h"
 #include "gdb.h"
+#ifdef WANT_MONITOR
+#include "monitor.h"
+#endif
 #include "joystick.h"
 #include "keyboard.h"
 #include "logging.h"
@@ -157,6 +160,9 @@ struct coco3 {
 	int stop_signal;
 #ifdef WANT_GDB_TARGET
 	struct gdb_interface *gdb_interface;
+#endif
+#ifdef WANT_MONITOR
+	struct monitor_interface *monitor_interface;
 #endif
 
 	struct tape_interface *tape_interface;
@@ -676,6 +682,15 @@ static _Bool coco3_finish(struct part *p) {
 	}
 #endif
 
+#ifdef WANT_MONITOR
+	// Ladybug monitor (JSON-RPC). Activated by -monitor flag.
+	if (xroar.cfg.debug.monitor) {
+		mcc3->monitor_interface = monitor_interface_new(xroar.cfg.debug.monitor,
+		                                                xroar.cfg.debug.monitor_halt_on_start,
+		                                                m);
+	}
+#endif
+
 	// XXX until we serialise sound information
 	update_sound_mux_source(mcc3);
 	sound_set_mux_enabled(mcc3->snd, PIA_VALUE_CB2(mcc3->PIA1));
@@ -694,6 +709,11 @@ static void coco3_free(struct part *p) {
 #ifdef WANT_GDB_TARGET
 	if (mcc3->gdb_interface) {
 		gdb_interface_free(mcc3->gdb_interface);
+	}
+#endif
+#ifdef WANT_MONITOR
+	if (mcc3->monitor_interface) {
+		monitor_interface_free(mcc3->monitor_interface);
 	}
 #endif
 	if (mcc3->keyboard.interface) {
@@ -879,15 +899,26 @@ static enum machine_run_state coco3_run(struct machine *m, int ncycles) {
 		}
 		gdb_run_unlock(mcc3->gdb_interface);
 		return machine_run_state_ok;
-	} else {
+	}
 #endif
+#ifdef WANT_MONITOR
+	if (mcc3->monitor_interface) {
+		enum monitor_run_state mst = monitor_run_lock(mcc3->monitor_interface);
+		if (mst == monitor_run_state_halted) {
+			monitor_run_unlock(mcc3->monitor_interface);
+			return machine_run_state_stopped;
+		}
 		mcc3->cycles += ncycles;
 		mcc3->CPU->running = 1;
 		mcc3->CPU->run(mcc3->CPU);
+		monitor_run_unlock(mcc3->monitor_interface);
 		return machine_run_state_ok;
-#ifdef WANT_GDB_TARGET
 	}
 #endif
+	mcc3->cycles += ncycles;
+	mcc3->CPU->running = 1;
+	mcc3->CPU->run(mcc3->CPU);
+	return machine_run_state_ok;
 }
 
 static void coco3_single_step(struct machine *m) {

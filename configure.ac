@@ -176,6 +176,9 @@ AC_ARG_ENABLE([traps],
 AC_ARG_ENABLE([gdb_target],
 	AS_HELP_STRING([--disable-gdb-target], [don't include GDB target (requires pthreads)]) )
 
+AC_ARG_ENABLE([monitor],
+	AS_HELP_STRING([--enable-monitor], [include Ladybug -monitor JSON-RPC target (requires pthreads); default off]) )
+
 unset with_opengl
 
 #'
@@ -844,6 +847,17 @@ AM_COND_IF([PTHREADS], [
 
 AM_CONDITIONAL([GDB], [test -n "$have_gdb_target"])
 AM_COND_IF([GDB], [AC_DEFINE([WANT_GDB_TARGET], 1, [GDB target])])
+
+### Ladybug monitor target (JSON-RPC)
+
+unset have_monitor
+AM_COND_IF([PTHREADS], [
+		AS_IF([test "x$enable_monitor" = "xyes"], [
+			have_monitor=1
+			]) ])
+
+AM_CONDITIONAL([MONITOR], [test -n "$have_monitor"])
+AM_COND_IF([MONITOR], [AC_DEFINE([WANT_MONITOR], 1, [Ladybug monitor JSON-RPC target])])
 
 ### Misc tests & features
 

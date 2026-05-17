@@ -564,6 +564,12 @@ xroar_SOURCES += \
 	gdb.c gdb.h
 endif
 
+if MONITOR
+xroar_SOURCES += \
+	monitor.c monitor.h \
+	cJSON.c cJSON.h
+endif
+
 endif
 
 if TRE

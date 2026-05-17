@@ -137,6 +137,9 @@ struct xroar_cfg {
 		_Bool gdb;
 		char *gdb_ip;
 		char *gdb_port;
+		// Ladybug monitor JSON-RPC (see monitor.h)
+		char *monitor;
+		_Bool monitor_halt_on_start;
 	} debug;
 };
 
