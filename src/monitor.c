@@ -28,6 +28,7 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/time.h>
+#include <signal.h>
 
 #ifndef WINDOWS32
 #include <fcntl.h>
@@ -242,6 +243,16 @@ struct monitor_interface *monitor_interface_new(const char *endpoint,
 	                               : monitor_run_state_running;
 	mip->bound_host = host;
 	mip->bound_port = port;
+
+	/* A client that connects and immediately disconnects (e.g. a readiness
+	 * probe) can leave a write() in send_hello / event broadcast racing
+	 * against a closed socket. Without this, that write() raises SIGPIPE and
+	 * the default disposition kills the whole XRoar process. Ignore it
+	 * process-wide so the write() instead returns -1/EPIPE, which the send
+	 * paths already treat as best-effort / connection-dead. */
+#ifndef WINDOWS32
+	signal(SIGPIPE, SIG_IGN);
+#endif
 
 	struct addrinfo hints;
 	memset(&hints, 0, sizeof(hints));
